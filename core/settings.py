@@ -17,6 +17,7 @@ from decouple import config
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+APP_DATA_DIR = Path(os.environ.get("APP_DATA_DIR", BASE_DIR))
 
 
 # Quick-start development settings - unsuitable for production
@@ -205,4 +206,4 @@ SPECTACULAR_SETTINGS = {
 
 # Media files (uploads)
 MEDIA_URL = "/media/"
-MEDIA_ROOT = os.path.join(BASE_DIR, "media")
+MEDIA_ROOT = APP_DATA_DIR / "media"

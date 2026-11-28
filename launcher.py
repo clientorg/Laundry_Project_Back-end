@@ -71,6 +71,8 @@ DB_USER = "root"
 DB_PASSWORD = ""
 DB_NAME = "laundry"
 
+SUPERADMIN_DEFAULT_PASSWORD = "Safiyo@Admin#2026!"
+
 NOWIN = subprocess.CREATE_NO_WINDOW
 
 LOG_DIR = DATA / "logs"
@@ -738,32 +740,15 @@ def create_superadmin():
     User = get_user_model()
 
     if not User.objects.filter(username="superadmin").exists():
-        password = secrets.token_urlsafe(12)
         User.objects.create_superuser(
             username="superadmin",
             email="superadmin@example.com",
-            password=password,
-        )
-        log.info("Superadmin created.")
-
-        # Shown once, and saved so it can still be found if the dialog is dismissed.
-        # Delete the file after noting the password.
-        password_file = DATA / "superadmin_password.txt"
-        try:
-            password_file.write_text(
-                f"username: superadmin\npassword: {password}\n", encoding="utf-8"
-            )
-        except Exception as exc:
-            log.warning("Could not save %s: %s", password_file, exc)
-        startup_notes.append(
-            (
-                "info",
-                "A superadmin account was created.\n\n"
-                f"Username: superadmin\nPassword: {password}\n\n"
-                f"Please note it down and delete:\n{password_file}",
-            )
+            password=SUPERADMIN_DEFAULT_PASSWORD,
         )
 
+        log.info("Superadmin created successfully.")
+    else:
+        log.info("Superadmin already exists.")
 
 # ---- Licensing -------------------------------------------------------------
 
@@ -1230,6 +1215,15 @@ def run_activate_mode():
 class LoadingWindow:
     def __init__(self):
         self.root = tk.Tk()
+
+        icon_path = APP_DIR / "assets" / "SafiyoLaundry.ico"
+
+        if icon_path.is_file():
+            try:
+                self.root.iconbitmap(str(icon_path))
+            except tk.TclError:
+                log.warning("Could not load application icon.")
+
         self.messages = queue.Queue()
         self.runtime_license_win = None
         self.runtime_license_controls = None
