@@ -1,9 +1,10 @@
 # package imports
 from django.utils import timezone
+from drf_spectacular.utils import extend_schema
 from rest_framework import generics, permissions
 from rest_framework_simplejwt.authentication import JWTAuthentication
-from drf_spectacular.utils import extend_schema
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import JSONParser, FormParser, MultiPartParser
 
 # laundry mixin imports
 from .mixins import BranchQuerysetMixin
@@ -74,6 +75,8 @@ class OrganizationListCreateView(PermissionRequiredMixin, generics.ListCreateAPI
     authentication_classes = [JWTAuthentication]
     permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
 
+    parser_classes = [JSONParser, FormParser, MultiPartParser]
+
     permission_map = {
         "GET": ["organizations.view_organization", "orders.view_order"],
         "POST": "organizations.add_organization",
@@ -118,6 +121,8 @@ class OrganizationRetrieveUpdateDestroyView(
     serializer_class = OrganizationSerializer
     authentication_classes = [JWTAuthentication]
     permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    parser_classes = [JSONParser, FormParser, MultiPartParser]
 
     permission_map = {
         "GET": "organizations.view_organization",

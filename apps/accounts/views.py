@@ -194,6 +194,7 @@ def get_organization_details(request, user):
             "organization_currency_code": organization.currency_code,
             "organization_service_vat_percent": organization.service_vat_percent,
             "organization_vat_registration_number": organization.vat_registration_number,
+            "organization_contact_mobile_number": organization.contact_mobile_number,
             "is_org_user": True,
         }
 
@@ -225,6 +226,10 @@ def get_organization_details(request, user):
                 branch.vat_registration_number
                 or (parent.vat_registration_number if parent else None)
             ),
+            "organization_contact_mobile_number": (
+                branch.contact_mobile_number
+                or (parent.contact_mobile_number if parent else None)
+            ),
             "is_org_user": False,
         }
 
@@ -236,9 +241,9 @@ def get_organization_details(request, user):
         "organization_currency_code": None,
         "organization_service_vat_percent": None,
         "organization_vat_registration_number": None,
+        "organization_contact_mobile_number": None,
         "is_org_user": False,
     }
-
 class LoginAPIView(APIView):
     serializer_class = LoginSerializer
 
