@@ -29,6 +29,9 @@ class BranchSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "description",
+            "logo",
+            "place",
+            "cr_number",
             "currency_code",
             "service_vat_percent",
             "vat_registration_number",
@@ -114,6 +117,9 @@ class OrganizationSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "description",
+            "logo",
+            "place",
+            "cr_number",
             "address",
             "contact_name",
             "contact_mobile_number",
@@ -334,6 +340,22 @@ class OrganizationCreateSerializer(serializers.Serializer):
     # Organization
     name = serializers.CharField(max_length=255)
     description = serializers.CharField(required=False, allow_blank=True)
+    logo = serializers.ImageField(
+        required=False,
+        allow_null=True,
+    )
+    place = serializers.CharField(
+        max_length=150,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
+    cr_number = serializers.CharField(
+        max_length=50,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
     address = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     contact_name = serializers.CharField(
         max_length=255,

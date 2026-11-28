@@ -1,9 +1,15 @@
+import uuid
+from pathlib import Path
 from django.db import models
 from django.contrib.auth import get_user_model
 
 # laundry model imports
 from apps.organizations.models import Organization
 
+def item_image_upload_to(instance, filename):
+    extension = Path(filename).suffix.lower()
+    unique_filename = f"{uuid.uuid4().hex}{extension}"
+    return f"item_images/{unique_filename}"
 
 # Create your models here.
 User = get_user_model()
@@ -117,7 +123,7 @@ class Item(models.Model):
     )
 
     image = models.ImageField(
-        upload_to="item_images/",
+        upload_to=item_image_upload_to,
         null=True,
         blank=True,
         help_text="Upload an image of the item",
