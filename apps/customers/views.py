@@ -2,11 +2,9 @@ from django.shortcuts import render
 from django.http import HttpResponse 
 
 # package imports
-from rest_framework import status
-from rest_framework import generics
 from rest_framework.response import Response
-from rest_framework import generics, permissions
 from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework import status, generics, permissions, filters
 from drf_spectacular.utils import extend_schema, OpenApiParameter
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
@@ -73,6 +71,9 @@ class CustomerListCreateView(
     serializer_class = CustomerSerializer
     authentication_classes = [JWTAuthentication]
     permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    filter_backends = [filters.SearchFilter]
+    search_fields = ["name", "mobile_number"]
 
     permission_map = {
         "GET": ["customers.view_customer", "orders.add_order"],

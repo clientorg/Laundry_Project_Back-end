@@ -414,6 +414,11 @@ class PnLReportView(APIView):
         OpenApiParameter("from_date", OpenApiTypes.DATE, description="Filter by order date from"),
         OpenApiParameter("to_date", OpenApiTypes.DATE, description="Filter by order date to"),
         OpenApiParameter("category", OpenApiTypes.INT, description="Filter by customer category ID"),
+        OpenApiParameter(
+            "search",
+            OpenApiTypes.STR,
+            description="Search customers by name or mobile number",
+        ),
     ],
 )
 class CustomerListReportView(APIView):
@@ -427,10 +432,16 @@ class CustomerListReportView(APIView):
         from_date = request.query_params.get("from_date")
         to_date = request.query_params.get("to_date")
         category_id = request.query_params.get("category")
+        search = request.query_params.get("search", "").strip()
 
         customers_qs = _filter_by_org_branch(Customer.objects.all(), user)
         if category_id:
             customers_qs = customers_qs.filter(category_id=category_id)
+        if search:
+            customers_qs = customers_qs.filter(
+                Q(name__icontains=search)
+                | Q(mobile_number__icontains=search)
+            )
 
         # Build order filter
         order_filter = Q()
@@ -492,6 +503,13 @@ class CustomerListReportView(APIView):
     tags=["Reports: Customers"],
     summary="Unpaid Customers Report",
     description="Lists customers with outstanding (unpaid) credit balance > 0.",
+    parameters=[
+        OpenApiParameter(
+            "search",
+            OpenApiTypes.STR,
+            description="Search customers by name or mobile number",
+        ),
+    ],
 )
 class UnpaidCustomersReportView(APIView):
     authentication_classes = [JWTAuthentication]
@@ -501,7 +519,14 @@ class UnpaidCustomersReportView(APIView):
 
     def get(self, request):
         user = request.user
+        search = request.query_params.get("search", "").strip()
+        
         customers_qs = _filter_by_org_branch(Customer.objects.all(), user)
+        if search:
+            customers_qs = customers_qs.filter(
+                Q(name__icontains=search)
+                | Q(mobile_number__icontains=search)
+            )
 
         customers_qs = customers_qs.annotate(
             total_credit=Coalesce(
