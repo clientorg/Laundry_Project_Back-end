@@ -558,7 +558,7 @@ def database_belongs_to_app():
 
 
 def init_db(status_callback):
-    status_callback("Initializing database for first use...")
+    status_callback("Preparing your workspace for first use...")
     DATADIR.mkdir(parents=True, exist_ok=True)
     run_tool(
         [
@@ -947,17 +947,28 @@ def periodic_license_check():
         STOP_EVENT.wait(LICENSE_RECHECK_SECONDS)
 
 
-def prepare_backend():
+def prepare_backend(status_callback):
     """Prepare Django in order: migrations, countries, superadmin, then licence."""
+
     os.environ.update(backend_environment())
+
+    status_callback("Initializing SafiyoLaundry...")
     django.setup()
     check_cancelled()
+
+    status_callback("Applying application updates...")
     run_migrations()
     check_cancelled()
+
+    status_callback("Preparing essential information...")
     load_countries()
     check_cancelled()
+
+    status_callback("Preparing account access...")
     create_superadmin()  # Superadmin creation must precede all licence checks.
     check_cancelled()
+
+    status_callback("Verifying your licence...")
     check_license()
 
     from django.db import connections
@@ -1512,14 +1523,16 @@ class Application:
                 return
 
             self.status(
-                "Waiting for activation..." if state == "missing" else "Waiting for licence renewal..."
+                "Activation required to continue..."
+                if state == "missing"
+                else "Licence renewal required to continue..."
             )
             token = self.loading.ask_license(state, expires, error)
             if token is None:
                 raise StartupCancelled("Activation was cancelled by the user or installer.")
 
             self.check_cancelled()
-            self.status("Validating activation key...")
+            self.status("Verifying your activation...")
             ok, error = apply_key_text(token)
             if ok:
                 state, expires = refresh_license_state()
@@ -1538,6 +1551,7 @@ class Application:
         self.startup_complete = True
         READY_ENABLED = True
         sync_ready_marker(state)
+        self.status("Opening your workspace...")
         log.info("Licence valid through %s. Opening %s", expires, APP_URL)
         webbrowser.open(APP_URL)
 
@@ -1554,7 +1568,7 @@ class Application:
             log.info("=" * 60)
             self.check_cancelled()
 
-            self.status("Checking application files...")
+            self.status("Checking application components...")
             for path in (NGINX, NGINX_TEMPLATE, NGINX_MIME, DB_BIN):
                 if not path.exists():
                     raise FileNotFoundError(f"Required file not found:\n{path}")
@@ -1562,7 +1576,7 @@ class Application:
                 raise FileNotFoundError(f"Frontend directory not found:\n{FRONTEND_DIR}")
 
             self.check_cancelled()
-            self.status("Checking database...")
+            self.status("Checking local services...")
             db_running = database_is_available()
             if not db_running and port_open(DB_PORT):
                 raise RuntimeError(
@@ -1575,7 +1589,7 @@ class Application:
                     self.check_cancelled()
                     init_db(self.status)
                 self.check_cancelled()
-                self.status("Starting database...")
+                self.status("Starting essential services...")
                 self.db, self.db_log_handle = start_db()
                 self.owns_db = True
                 if not wait_for(
@@ -1603,13 +1617,12 @@ class Application:
                 log.info("Reusing the existing SafiyoLaundry MariaDB (data directory verified).")
 
             self.check_cancelled()
-            self.status("Preparing application database...")
+            self.status("Preparing your workspace...")
             create_database()
 
             # Required order: django.setup -> migrations -> countries -> superadmin -> licence check.
             self.check_cancelled()
-            self.status("Preparing backend...")
-            prepare_backend()
+            prepare_backend(self.status)
 
             self.check_cancelled()
             self.ensure_license()
@@ -1627,7 +1640,7 @@ class Application:
                 )
 
             self.check_cancelled()
-            self.status("Starting backend...")
+            self.status("Starting application services...")
             self.server, self.server_thread = start_backend_server()
             self.owns_backend = True
             if not wait_for(
@@ -1642,12 +1655,12 @@ class Application:
             log.info("Backend is ready.")
 
             self.check_cancelled()
-            self.status("Preparing web server...")
+            self.status("Preparing your interface...")
             self.nginx_config = prepare_nginx()
             test_nginx(self.nginx_config)
             self.check_cancelled()
 
-            self.status("Starting web server...")
+            self.status("Launching your workspace...")
             self.web, self.nginx_log_handle = start_nginx(self.nginx_config)
             self.owns_nginx = True
             if not wait_for(
@@ -1662,7 +1675,7 @@ class Application:
             log.info("Frontend is ready.")
 
             self.check_cancelled()
-            self.status("Application ready!")
+            self.status("Finalizing startup...")
             self.finish_startup()
 
         except StartupCancelled:
