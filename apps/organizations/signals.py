@@ -50,7 +50,6 @@ def create_default_groups_for_org(user, organization):
         "change_group",
         "delete_group",
         "add_branch",
-        "change_branch",
         "delete_branch",
         "add_permission",
         "change_permission",
