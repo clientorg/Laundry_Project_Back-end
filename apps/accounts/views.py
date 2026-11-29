@@ -196,6 +196,7 @@ def get_organization_details(request, user):
             "organization_vat_registration_number": organization.vat_registration_number,
             "organization_contact_mobile_number": organization.contact_mobile_number,
             "is_org_user": True,
+            "is_branch_user": False,
         }
 
     branch = user.branches.select_related("parent").first()
@@ -231,6 +232,7 @@ def get_organization_details(request, user):
                 or (parent.contact_mobile_number if parent else None)
             ),
             "is_org_user": False,
+            "is_branch_user": True,
         }
 
     return {
@@ -243,6 +245,7 @@ def get_organization_details(request, user):
         "organization_vat_registration_number": None,
         "organization_contact_mobile_number": None,
         "is_org_user": False,
+        "is_branch_user": False,
     }
 class LoginAPIView(APIView):
     serializer_class = LoginSerializer
