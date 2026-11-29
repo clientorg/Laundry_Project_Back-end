@@ -41,7 +41,6 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "core.settings")
 # ============================================================
 
 APP_NAME = "SafiyoLaundry"
-APP_URL = "http://127.0.0.1:4200"
 
 # launcher.exe lives in <install>\backend, everything else is one level up.
 APP_DIR = (
@@ -63,15 +62,17 @@ NGINX_PREFIX = DATA / "nginx"
 FRONTEND_DIR = ROOT / "frontend"
 
 DB_HOST = "127.0.0.1"
-DB_PORT = 3307
-API_PORT = 8000
-WEB_PORT = 4200
+DB_PORT = 38421
+API_PORT = 38423
+WEB_PORT = 38424
+
+APP_URL = f"http://127.0.0.1:{WEB_PORT}"
 
 DB_USER = "root"
-DB_PASSWORD = ""
+DB_PASSWORD = "lDTXbiQpKb8wNFf8"
 DB_NAME = "laundry"
 
-SUPERADMIN_DEFAULT_PASSWORD = "Safiyo@Admin#2026!"
+SUPERADMIN_DEFAULT_PASSWORD = "k4pgyciEZD5x4yf5"
 
 NOWIN = subprocess.CREATE_NO_WINDOW
 
@@ -511,6 +512,7 @@ def database_is_available():
                 db_exe("mariadb-admin.exe", "mysqladmin.exe"),
                 f"-u{DB_USER}",
                 f"--port={DB_PORT}",
+                f"--password={DB_PASSWORD}",
                 f"-h{DB_HOST}",
                 "ping",
             ],
@@ -528,6 +530,7 @@ def database_belongs_to_app():
             [
                 db_exe("mariadb.exe", "mysql.exe"),
                 f"-u{DB_USER}",
+                f"--password={DB_PASSWORD}",
                 f"--port={DB_PORT}",
                 f"-h{DB_HOST}",
                 "--protocol=TCP",
@@ -565,6 +568,7 @@ def init_db(status_callback):
             db_exe("mariadb-install-db.exe", "mysql_install_db.exe"),
             f"--datadir={DATADIR}",
             f"--port={DB_PORT}",
+            f"--password={DB_PASSWORD}",
         ]
     )
     log.info("MariaDB initialization completed.")
@@ -603,6 +607,7 @@ def create_database():
         [
             db_exe("mariadb.exe", "mysql.exe"),
             f"-u{DB_USER}",
+            f"--password={DB_PASSWORD}",
             f"--port={DB_PORT}",
             f"-h{DB_HOST}",
             "-e",
@@ -619,6 +624,7 @@ def stop_db():
             [
                 db_exe("mariadb-admin.exe", "mysqladmin.exe"),
                 f"-u{DB_USER}",
+                f"--password={DB_PASSWORD}",
                 f"--port={DB_PORT}",
                 f"-h{DB_HOST}",
                 "shutdown",

@@ -403,3 +403,6 @@ class DeliveryTypeSerializer(serializers.ModelSerializer, OrgBranchAssignMixin):
 
 class DatabaseBackupRestoreSerializer(serializers.Serializer):
     filename = serializers.CharField(required=True)
+
+class DatabaseBackupUploadSerializer(serializers.Serializer):
+    file = serializers.FileField()

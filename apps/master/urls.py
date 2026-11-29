@@ -46,6 +46,8 @@ from .views import (
     DatabaseBackupView,
     DatabaseBackupRestoreView,
     DatabaseBackupDeleteView,
+    DatabaseBackupUploadView,
+    DatabaseBackupDownloadView
 )
 
 # urls.py
@@ -234,9 +236,19 @@ urlpatterns = [
         name="database-backup",
     ),
     path(
+        "system/backup/upload/",
+        DatabaseBackupUploadView.as_view(),
+        name="database-backup-upload",
+    ),
+    path(
         "system/backup/restore/",
         DatabaseBackupRestoreView.as_view(),
         name="database-backup-restore",
+    ),
+    path(
+        "system/backup/<str:filename>/download/",
+        DatabaseBackupDownloadView.as_view(),
+        name="database-backup-download",
     ),
     path(
         "system/backup/<str:filename>/",

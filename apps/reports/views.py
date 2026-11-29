@@ -441,6 +441,7 @@ class CustomerListReportView(APIView):
             customers_qs = customers_qs.filter(
                 Q(name__icontains=search)
                 | Q(mobile_number__icontains=search)
+                | Q(customer_id__icontains=search)
             )
 
         # Build order filter
@@ -526,6 +527,7 @@ class UnpaidCustomersReportView(APIView):
             customers_qs = customers_qs.filter(
                 Q(name__icontains=search)
                 | Q(mobile_number__icontains=search)
+                | Q(customer_id__icontains=search)
             )
 
         customers_qs = customers_qs.annotate(

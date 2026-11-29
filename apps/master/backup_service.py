@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterator
 
 from django.conf import settings
+from django.db import connections
 
 
 class DatabaseBackupService:
@@ -182,6 +183,21 @@ class DatabaseBackupService:
                 temp_path.unlink(missing_ok=True)
 
     @classmethod
+    def _run_pending_migrations(cls):
+        from django.core.management import call_command
+        from django.db import connections
+
+        connections.close_all()
+
+        call_command(
+            "migrate",
+            interactive=False,
+            verbosity=0,
+        )
+
+        connections.close_all()
+
+    @classmethod
     def _run_client(
         cls,
         executable: Path,
@@ -240,7 +256,7 @@ class DatabaseBackupService:
 
         backup_dir = cls.ensure_backup_directory()
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
-        base_name = f"{config['name']}_{timestamp}"
+        base_name = f"safiolaundry_{timestamp}"
         sql_temp = backup_dir / f".{base_name}.sql.tmp"
         zip_temp = backup_dir / f".{base_name}.zip.tmp"
         zip_file = backup_dir / f"{base_name}.zip"
@@ -298,6 +314,165 @@ class DatabaseBackupService:
             raise
 
     @classmethod
+    def _validate_uploaded_backup(cls, backup_file: Path) -> None:
+        """Validate an uploaded SafiyoLaundry ZIP backup."""
+        if backup_file.suffix.lower() != ".zip":
+            raise ValueError("Only .zip backup files are supported.")
+
+        max_uncompressed_size = int(
+            getattr(settings, "DB_BACKUP_MAX_UNCOMPRESSED_SIZE", 20 * 1024**3)
+        )
+
+        try:
+            with zipfile.ZipFile(backup_file, "r") as archive:
+                sql_members = [
+                    item
+                    for item in archive.infolist()
+                    if not item.is_dir()
+                    and item.filename.lower().endswith(".sql")
+                ]
+
+                if len(sql_members) != 1:
+                    raise ValueError(
+                        "Backup ZIP must contain exactly one SQL backup file."
+                    )
+
+                member = sql_members[0]
+                member_path = PurePosixPath(member.filename)
+
+                if (
+                    member_path.is_absolute()
+                    or ".." in member_path.parts
+                    or "\\" in member.filename
+                    or not member_path.name
+                ):
+                    raise ValueError(
+                        "Invalid SQL file path in backup archive."
+                    )
+
+                if member.file_size <= 0:
+                    raise ValueError(
+                        "The SQL backup inside the ZIP is empty."
+                    )
+
+                if (
+                    max_uncompressed_size > 0
+                    and member.file_size > max_uncompressed_size
+                ):
+                    raise ValueError(
+                        "The SQL backup inside the ZIP is too large."
+                    )
+
+                if member.flag_bits & 0x1:
+                    raise ValueError(
+                        "Password-protected backup ZIP files are not supported."
+                    )
+
+                bad_member = archive.testzip()
+
+                if bad_member is not None:
+                    raise ValueError(
+                        f"Backup archive is corrupted: {bad_member}"
+                    )
+
+        except ValueError:
+            raise
+
+        except Exception as exc:
+            raise ValueError(
+                "Invalid or corrupted backup ZIP file."
+            ) from exc
+
+    @classmethod
+    def upload_backup(cls, uploaded_file) -> dict:
+        """Validate and save an uploaded ZIP backup."""
+        original_filename = getattr(uploaded_file, "name", None)
+
+        if (
+            not isinstance(original_filename, str)
+            or not original_filename.strip()
+        ):
+            raise ValueError("Backup filename is required.")
+
+        if (
+            "\x00" in original_filename
+            or "/" in original_filename
+            or "\\" in original_filename
+            or original_filename in {".", ".."}
+            or Path(original_filename).name != original_filename
+        ):
+            raise ValueError("Invalid backup filename.")
+
+        suffix = Path(original_filename).suffix.lower()
+
+        if suffix != ".zip":
+            raise ValueError("Only .zip backup files are supported.")
+
+        max_upload_size = int(
+            getattr(settings, "DB_BACKUP_MAX_UPLOAD_SIZE", 2 * 1024**3)
+        )
+
+        file_size = getattr(uploaded_file, "size", None)
+
+        if file_size is not None and file_size > max_upload_size:
+            raise ValueError(
+                "Uploaded backup exceeds the maximum allowed file size."
+            )
+
+        # Generate the standard SafiyoLaundry backup filename.
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+        filename = f"safiolaundry_{timestamp}.zip"
+
+        backup_dir = cls.ensure_backup_directory()
+        destination = backup_dir / filename
+
+        temp_path = None
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=".safiyolaundry-upload-",
+                suffix=".zip",
+                dir=backup_dir,
+                delete=False,
+            ) as temp_file:
+                temp_path = Path(temp_file.name)
+                total_size = 0
+
+                for chunk in uploaded_file.chunks():
+                    total_size += len(chunk)
+
+                    if total_size > max_upload_size:
+                        raise ValueError(
+                            "Uploaded backup exceeds the maximum allowed file size."
+                        )
+
+                    temp_file.write(chunk)
+
+            if total_size == 0:
+                raise ValueError("The uploaded backup file is empty.")
+
+            # Validate the ZIP before publishing it.
+            cls._validate_uploaded_backup(temp_path)
+
+            # Atomically publish without overwriting an existing backup.
+            try:
+                os.link(temp_path, destination)
+            except FileExistsError:
+                raise FileExistsError(
+                    f"A backup named '{filename}' already exists."
+                )
+
+            temp_path.unlink()
+            temp_path = None
+
+            return cls.get_backup_details(destination)
+
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+    @classmethod
     def list_backups(cls) -> list[dict]:
         backup_dir = cls.ensure_backup_directory()
         backups: list[dict] = []
@@ -305,7 +480,7 @@ class DatabaseBackupService:
         for file in backup_dir.iterdir():
             if file.is_symlink() or not file.is_file():
                 continue
-            if file.suffix.lower() not in {".zip", ".sql"}:
+            if file.suffix.lower() != ".zip":
                 continue
             backups.append(cls.get_backup_details(file))
 
@@ -333,82 +508,180 @@ class DatabaseBackupService:
             raise FileNotFoundError(f"Backup not found: {filename}")
         if not backup_file.is_file() or backup_file.resolve().parent != backup_dir:
             raise ValueError("Invalid backup file location.")
-        if backup_file.suffix.lower() not in {".zip", ".sql"}:
+        if backup_file.suffix.lower() != ".zip":
             raise ValueError("Invalid backup file type.")
         return backup_file
 
     @classmethod
-    def restore_backup(cls, filename: str) -> bool:
-        config = cls.get_database_config()
-        cls.check_database()
-
-        backup_file = cls.get_backup_file(filename)
-        mysql = cls.get_mysql()
+    def _restore_zip_file(
+        cls,
+        backup_file: Path,
+        config: dict[str, str],
+        mysql: Path,
+    ) -> None:
+        """Import a ZIP backup into the configured MariaDB database."""
         temp_sql: Path | None = None
 
         try:
-            if backup_file.suffix.lower() == ".zip":
-                with zipfile.ZipFile(backup_file, "r") as archive:
-                    bad_member = archive.testzip()
-                    if bad_member is not None:
-                        raise RuntimeError(f"Backup archive is corrupted: {bad_member}")
+            cls._validate_uploaded_backup(backup_file)
 
-                    sql_members = [
-                        item
-                        for item in archive.infolist()
-                        if not item.is_dir() and item.filename.lower().endswith(".sql")
-                    ]
-                    if len(sql_members) != 1:
-                        raise RuntimeError(
-                            "Backup ZIP must contain exactly one SQL backup file."
+            with zipfile.ZipFile(backup_file, "r") as archive:
+                sql_members = [
+                    item
+                    for item in archive.infolist()
+                    if not item.is_dir()
+                    and item.filename.lower().endswith(".sql")
+                ]
+
+                if len(sql_members) != 1:
+                    raise RuntimeError(
+                        "Backup ZIP must contain exactly one SQL backup file."
+                    )
+
+                member = sql_members[0]
+
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    prefix="safiyolaundry-restore-",
+                    suffix=".sql",
+                    delete=False,
+                ) as output:
+                    temp_sql = Path(output.name)
+
+                    with archive.open(member, "r") as source:
+                        shutil.copyfileobj(
+                            source,
+                            output,
+                            length=1024 * 1024,
                         )
 
-                    member = sql_members[0]
-                    member_path = PurePosixPath(member.filename)
-                    if (
-                        member_path.is_absolute()
-                        or ".." in member_path.parts
-                        or "\\" in member.filename
-                        or not member_path.name
-                    ):
-                        raise RuntimeError("Invalid SQL file path in backup archive.")
-                    if member.file_size <= 0:
-                        raise RuntimeError("The SQL backup inside the ZIP is empty.")
-
-                    # Stream the one validated SQL member to a random temp file;
-                    # do not extract archive-controlled paths to the filesystem.
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        prefix="safiyolaundry-restore-",
-                        suffix=".sql",
-                        delete=False,
-                    ) as output:
-                        temp_sql = Path(output.name)
-                        with archive.open(member, "r") as source:
-                            shutil.copyfileobj(source, output, length=1024 * 1024)
-            else:
-                temp_sql = backup_file
+            if not temp_sql.is_file() or temp_sql.stat().st_size == 0:
+                raise RuntimeError("The extracted SQL backup is empty.")
 
             with temp_sql.open("rb") as sql_input:
                 result = cls._run_client(
                     mysql,
-                    ["--protocol=TCP", config["name"]],
+                    [
+                        "--protocol=TCP",
+                        config["name"],
+                    ],
                     config,
                     stdin=sql_input,
-                    stdout=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
 
             if result.returncode != 0:
-                error = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+                error = (result.stderr or b"").decode(
+                    "utf-8",
+                    errors="replace",
+                ).strip()
+
                 raise RuntimeError(error or "Database restore failed.")
-            return True
 
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("Database restore timed out.") from exc
+
         finally:
-            if temp_sql is not None and temp_sql != backup_file:
+            if temp_sql is not None:
                 temp_sql.unlink(missing_ok=True)
+
+    @classmethod
+    def restore_backup(cls, filename: str) -> bool:
+        """
+        Restore a backup with automatic safety backup, migrations and rollback.
+
+        If restoration or migrations fail, attempt to restore the original
+        database using the automatically created safety backup.
+        """
+
+        from django.db import connections
+
+        # 1. Validate the selected backup.
+        backup_file = cls.get_backup_file(filename)
+
+        if backup_file.suffix.lower() != ".zip":
+            raise ValueError("Only ZIP backup files can be restored.")
+
+        cls._validate_uploaded_backup(backup_file)
+
+        # 2. Verify MariaDB executable.
+        mysql = cls.get_mysql()
+
+        if not mysql.is_file():
+            raise RuntimeError(
+                f"MariaDB executable not found: {mysql}"
+            )
+
+        config = cls.get_database_config()
+
+        # 3. Create automatic safety backup.
+        # Do not proceed if safety backup creation fails.
+        safety_backup = cls.create_backup()
+
+        safety_backup_filename = safety_backup["name"]
+
+        safety_backup_file = cls.get_backup_file(
+            safety_backup_filename
+        )
+
+        try:
+            # 4. Restore selected backup and apply migrations.
+            connections.close_all()
+
+            try:
+                cls._restore_zip_file(
+                    backup_file,
+                    config,
+                    mysql,
+                )
+
+                # Apply migrations required by the current application.
+                cls._run_pending_migrations()
+
+                connections.close_all()
+
+                return True
+
+            except Exception as restore_error:
+
+                connections.close_all()
+
+                # 5. Selected restore or migration failed.
+                # Attempt to restore the original database.
+                try:
+                    cls._restore_zip_file(
+                        safety_backup_file,
+                        config,
+                        mysql,
+                    )
+
+                    connections.close_all()
+
+                except Exception as rollback_error:
+
+                    connections.close_all()
+
+                    # Both restoration and rollback failed.
+                    raise RuntimeError(
+                        "Database restore failed. "
+                        f"Restore error: {restore_error}. "
+                        "Automatic rollback also failed. "
+                        f"Rollback error: {rollback_error}. "
+                        "The safety backup is retained at: "
+                        f"{safety_backup_filename}"
+                    ) from rollback_error
+
+                # 6. Rollback succeeded.
+                raise RuntimeError(
+                    "Database restore failed. "
+                    "The database was rolled back using the automatic "
+                    f"safety backup: {safety_backup_filename}. "
+                    f"Restore error: {restore_error}"
+                ) from restore_error
+
+        finally:
+            connections.close_all()
 
     @classmethod
     def delete_backup(cls, filename: str) -> bool:

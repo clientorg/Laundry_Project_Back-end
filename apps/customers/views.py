@@ -73,7 +73,7 @@ class CustomerListCreateView(
     permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
 
     filter_backends = [filters.SearchFilter]
-    search_fields = ["name", "mobile_number"]
+    search_fields = ["name", "mobile_number", "customer_id"]
 
     permission_map = {
         "GET": ["customers.view_customer", "orders.add_order"],

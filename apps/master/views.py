@@ -1,4 +1,5 @@
 from django.shortcuts import render
+from django.http import FileResponse
 
 # package imports
 from rest_framework import status
@@ -28,6 +29,7 @@ from .serializers import (
     ServiceTypeSerializer,
     HandlingTypeSerializer,
     DeliveryTypeSerializer,
+    DatabaseBackupUploadSerializer
 )
 
 
@@ -708,16 +710,18 @@ class DatabaseBackupRestoreView(
     serializer_class = DatabaseBackupRestoreSerializer
 
     def post(self, request, *args, **kwargs):
-        filename = request.data.get("filename")
+        serializer = self.get_serializer(data=request.data)
 
-        if not filename:
+        if not serializer.is_valid():
             return Response(
                 {
                     "status": 0,
-                    "message": "Backup filename is required.",
+                    "message": serializer.errors,
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        filename = serializer.validated_data["filename"]
 
         try:
             DatabaseBackupService.restore_backup(filename)
@@ -727,7 +731,8 @@ class DatabaseBackupRestoreView(
                     "status": 1,
                     "message": "Database restored successfully.",
                     "filename": filename,
-                }
+                },
+                status=status.HTTP_200_OK,
             )
 
         except FileNotFoundError as exc:
@@ -737,6 +742,15 @@ class DatabaseBackupRestoreView(
                     "message": str(exc),
                 },
                 status=status.HTTP_404_NOT_FOUND,
+            )
+
+        except ValueError as exc:
+            return Response(
+                {
+                    "status": 0,
+                    "message": str(exc),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         except Exception as exc:
@@ -785,6 +799,149 @@ class DatabaseBackupDeleteView(
                     "message": str(exc),
                 },
                 status=status.HTTP_404_NOT_FOUND,
+            )
+
+        except Exception as exc:
+            return Response(
+                {
+                    "status": 0,
+                    "message": str(exc),
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+@extend_schema(
+    tags=["Database Backup"],
+    request=DatabaseBackupUploadSerializer,
+)
+class DatabaseBackupUploadView(
+    PermissionRequiredMixin,
+    generics.GenericAPIView,
+):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [
+        permissions.IsAuthenticated,
+        HasAccessPermission,
+    ]
+    parser_classes = [MultiPartParser, FormParser]
+    serializer_class = DatabaseBackupUploadSerializer
+
+    permission_map = {
+        "POST": "master.api_add_database_backup",
+    }
+
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+
+        if not serializer.is_valid():
+            return Response(
+                {
+                    "status": 0,
+                    "message": serializer.errors,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            backup = DatabaseBackupService.upload_backup(
+                serializer.validated_data["file"]
+            )
+
+            return Response(
+                {
+                    "status": 1,
+                    "message": "Database backup uploaded successfully.",
+                    "backup": backup,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+
+        except FileExistsError as exc:
+            return Response(
+                {
+                    "status": 0,
+                    "message": str(exc),
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        except ValueError as exc:
+            return Response(
+                {
+                    "status": 0,
+                    "message": str(exc),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        except Exception as exc:
+            return Response(
+                {
+                    "status": 0,
+                    "message": str(exc),
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+@extend_schema(tags=["Database Backup"])
+class DatabaseBackupDownloadView(
+    PermissionRequiredMixin,
+    generics.GenericAPIView,
+):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [
+        permissions.IsAuthenticated,
+        HasAccessPermission,
+    ]
+
+    permission_map = {
+        "GET": "master.api_view_database_backup",
+    }
+
+    def get(self, request, *args, **kwargs):
+        filename = kwargs.get("filename")
+
+        try:
+            backup_file = DatabaseBackupService.get_backup_file(filename)
+
+            if backup_file.suffix.lower() != ".zip":
+                return Response(
+                    {
+                        "status": 0,
+                        "message": "Only ZIP backup files can be downloaded.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            file_handle = backup_file.open("rb")
+
+            response = FileResponse(
+                file_handle,
+                as_attachment=True,
+                filename=backup_file.name,
+                content_type="application/zip",
+            )
+
+            response["Content-Length"] = str(backup_file.stat().st_size)
+
+            return response
+
+        except FileNotFoundError as exc:
+            return Response(
+                {
+                    "status": 0,
+                    "message": str(exc),
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        except ValueError as exc:
+            return Response(
+                {
+                    "status": 0,
+                    "message": str(exc),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         except Exception as exc:
