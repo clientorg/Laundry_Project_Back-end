@@ -1559,7 +1559,18 @@ class Application:
         sync_ready_marker(state)
         self.status("Opening your workspace...")
         log.info("Licence valid through %s. Opening %s", expires, APP_URL)
-        webbrowser.open(APP_URL)
+        try:
+            browser_opened = webbrowser.open(APP_URL)
+        except Exception:
+            browser_opened = False
+            log.exception("Could not open the default browser.")
+
+        if not browser_opened:
+            log.warning(
+                "SafiyoLaundry is running, but the browser could not be opened. "
+                "Open %s manually.",
+                APP_URL,
+            )
 
         self.loading.messages.put(("hide", None))
         self.loading.messages.put(("monitor", self.monitor_processes))
@@ -1834,24 +1845,37 @@ def main():
         return 2
 
     if not acquire_single_instance():
-        # The readiness marker is written only after mandatory licence validation
-        # and successful service startup.
-        if READY_FILE.exists() and port_open(API_PORT) and http_available(APP_URL):
-            webbrowser.open(APP_URL)
-            return 0
-        try:
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showinfo(
-                APP_NAME,
-                f"{APP_NAME} is already starting, awaiting activation, or shutting down. Please try again shortly.",
-                parent=root,
-            )
-            root.destroy()
-        except Exception:
-            log.info("Another SafiyoLaundry instance already holds the application lock.")
-        return 0
+        if READY_FILE.is_file():
+            log.info(f"{APP_NAME} is already running. Opening %s.", APP_URL)
 
+            try:
+                browser_opened = webbrowser.open(APP_URL)
+            except Exception:
+                browser_opened = False
+                log.exception("Could not open the browser.")
+
+            # Check services after opening the website.
+            services_ready = wait_for(
+                lambda: port_open(API_PORT) and http_available(APP_URL),
+                timeout=5,
+                description="existing application",
+            )
+
+            if not services_ready:
+                log.warning(
+                    f"Existing {APP_NAME} instance is not responding correctly."
+                )
+
+            if not browser_opened:
+                log.warning("Could not open the default browser automatically.")
+
+            return 0
+
+        log.info(
+            f"{APP_NAME} is already starting, awaiting activation, or shutting down."
+        )
+        return 0
+    
     STOP_EVENT.clear()
     READY_ENABLED = False
     READY_FILE.unlink(missing_ok=True)

@@ -12,6 +12,8 @@ original DatabaseBackupService implementation.
 
 from __future__ import annotations
 
+import stat
+import uuid
 import os
 import shutil
 import subprocess
@@ -21,7 +23,7 @@ import zipfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Iterator
+from typing import Generator
 
 from django.conf import settings
 from django.db import connections
@@ -87,6 +89,15 @@ class DatabaseBackupService:
         return Path(settings.BASE_DIR).resolve() / "backups"
 
     @classmethod
+    def get_media_dir(cls) -> Path:
+        media_root = getattr(settings, "MEDIA_ROOT", None)
+
+        if not media_root:
+            raise RuntimeError("Django MEDIA_ROOT is not configured.")
+
+        return Path(media_root).expanduser().resolve()
+
+    @classmethod
     def get_mysql(cls) -> Path:
         return cls.get_db_bin() / "mariadb.exe"
 
@@ -144,7 +155,7 @@ class DatabaseBackupService:
 
     @classmethod
     @contextmanager
-    def _client_options_file(cls, config: dict[str, str]) -> Iterator[Path]:
+    def _client_options_file(cls, config: dict[str, str]) -> Generator[Path, None, None]:
         """Write credentials to a short-lived user-temp option file.
 
         This avoids exposing a non-empty database password in process command
@@ -251,12 +262,21 @@ class DatabaseBackupService:
         cls.check_database()
 
         mysql_dump = cls.get_mysql_dump()
+
         if not mysql_dump.is_file():
-            raise RuntimeError(f"MariaDB dump executable not found: {mysql_dump}")
+            raise RuntimeError(
+                f"MariaDB dump executable not found: {mysql_dump}"
+            )
 
         backup_dir = cls.ensure_backup_directory()
+        media_root = cls.get_media_dir()
+
+        if media_root.exists() and not media_root.is_dir():
+            raise RuntimeError("MEDIA_ROOT is not a directory.")
+
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
         base_name = f"safiolaundry_{timestamp}"
+
         sql_temp = backup_dir / f".{base_name}.sql.tmp"
         zip_temp = backup_dir / f".{base_name}.zip.tmp"
         zip_file = backup_dir / f"{base_name}.zip"
@@ -275,6 +295,7 @@ class DatabaseBackupService:
         ]
 
         try:
+            # Create SQL database dump.
             with sql_temp.open("wb") as sql_output:
                 result = cls._run_client(
                     mysql_dump,
@@ -285,12 +306,19 @@ class DatabaseBackupService:
                 )
 
             if result.returncode != 0:
-                error = (result.stderr or b"").decode("utf-8", errors="replace").strip()
-                raise RuntimeError(error or "MariaDB database backup failed.")
+                error = (
+                    (result.stderr or b"")
+                    .decode("utf-8", errors="replace")
+                    .strip()
+                )
+                raise RuntimeError(
+                    error or "MariaDB database backup failed."
+                )
 
             if not sql_temp.is_file() or sql_temp.stat().st_size == 0:
                 raise RuntimeError("MariaDB produced an empty backup.")
 
+            # Create ZIP with SQL at root and media directory.
             with zipfile.ZipFile(
                 zip_temp,
                 mode="w",
@@ -298,15 +326,68 @@ class DatabaseBackupService:
                 compresslevel=6,
                 allowZip64=True,
             ) as archive:
-                archive.write(sql_temp, arcname=f"{base_name}.sql")
 
-            # Publish only a complete archive; clients never see a partial ZIP.
+                archive.write(
+                    sql_temp,
+                    arcname=f"{base_name}.sql",
+                )
+
+                # Preserve even an empty media directory.
+                archive.writestr("media/", b"")
+
+                if media_root.is_dir():
+                    def raise_walk_error(error: OSError):
+                        raise error
+
+                    for current_root, dirnames, filenames in os.walk(
+                        media_root,
+                        followlinks=False,
+                        onerror=raise_walk_error,
+                    ):
+                        current_dir = Path(current_root)
+
+                        for dirname in dirnames:
+                            directory = current_dir / dirname
+
+                            if directory.is_symlink():
+                                raise RuntimeError(
+                                    f"Symbolic links are not supported: {directory}"
+                                )
+
+                            relative_path = directory.relative_to(
+                                media_root
+                            ).as_posix()
+
+                            archive.writestr(
+                                f"media/{relative_path}/",
+                                b"",
+                            )
+
+                        for filename in filenames:
+                            media_file = current_dir / filename
+
+                            if media_file.is_symlink() or not media_file.is_file():
+                                raise RuntimeError(
+                                    f"Invalid media file: {media_file}"
+                                )
+
+                            relative_path = media_file.relative_to(
+                                media_root
+                            ).as_posix()
+
+                            archive.write(
+                                media_file,
+                                arcname=f"media/{relative_path}",
+                            )
+
             os.replace(zip_temp, zip_file)
             sql_temp.unlink(missing_ok=True)
+
             return cls.get_backup_details(zip_file)
 
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("Database backup timed out.") from exc
+
         except Exception:
             sql_temp.unlink(missing_ok=True)
             zip_temp.unlink(missing_ok=True)
@@ -315,20 +396,22 @@ class DatabaseBackupService:
 
     @classmethod
     def _validate_uploaded_backup(cls, backup_file: Path) -> None:
-        """Validate an uploaded SafiyoLaundry ZIP backup."""
         if backup_file.suffix.lower() != ".zip":
             raise ValueError("Only .zip backup files are supported.")
 
-        max_uncompressed_size = int(
+        max_size = int(
             getattr(settings, "DB_BACKUP_MAX_UNCOMPRESSED_SIZE", 20 * 1024**3)
         )
 
         try:
             with zipfile.ZipFile(backup_file, "r") as archive:
+                members = archive.infolist()
+
                 sql_members = [
                     item
-                    for item in archive.infolist()
+                    for item in members
                     if not item.is_dir()
+                    and PurePosixPath(item.filename).parts[0].casefold() != "media"
                     and item.filename.lower().endswith(".sql")
                 ]
 
@@ -337,35 +420,83 @@ class DatabaseBackupService:
                         "Backup ZIP must contain exactly one SQL backup file."
                     )
 
-                member = sql_members[0]
-                member_path = PurePosixPath(member.filename)
+                sql_member = sql_members[0]
 
-                if (
-                    member_path.is_absolute()
-                    or ".." in member_path.parts
-                    or "\\" in member.filename
-                    or not member_path.name
-                ):
-                    raise ValueError(
-                        "Invalid SQL file path in backup archive."
-                    )
+                if sql_member.file_size <= 0:
+                    raise ValueError("The SQL backup inside the ZIP is empty.")
 
-                if member.file_size <= 0:
-                    raise ValueError(
-                        "The SQL backup inside the ZIP is empty."
-                    )
+                sql_parts = PurePosixPath(sql_member.filename).parts
+                sql_parent_dirs = {
+                    "/".join(sql_parts[:i]) + "/"
+                    for i in range(1, len(sql_parts))
+                }
 
-                if (
-                    max_uncompressed_size > 0
-                    and member.file_size > max_uncompressed_size
-                ):
-                    raise ValueError(
-                        "The SQL backup inside the ZIP is too large."
-                    )
+                seen = set()
+                total_size = 0
 
-                if member.flag_bits & 0x1:
+                for item in members:
+                    name = item.filename
+
+                    if not name or "\x00" in name or "\\" in name:
+                        raise ValueError("Invalid path in backup archive.")
+
+                    path = PurePosixPath(name)
+                    parts = path.parts
+
+                    if (
+                        path.is_absolute()
+                        or not parts
+                        or ".." in parts
+                        or any(":" in part for part in parts)
+                    ):
+                        raise ValueError("Invalid path in backup archive.")
+
+                    if parts[0].casefold() == "media" and parts[0] != "media":
+                        raise ValueError("Invalid media directory name.")
+
+                    mode = item.external_attr >> 16
+
+                    if stat.S_ISLNK(mode):
+                        raise ValueError(
+                            "Symbolic links are not allowed in backups."
+                        )
+
+                    if item.flag_bits & 0x1:
+                        raise ValueError(
+                            "Password-protected backup ZIP files are not supported."
+                        )
+
+                    normalized_name = path.as_posix().casefold()
+
+                    if normalized_name in seen:
+                        raise ValueError(
+                            "Backup archive contains duplicate paths."
+                        )
+
+                    seen.add(normalized_name)
+
+                    is_media = parts[0] == "media"
+
+                    if is_media:
+                        if len(parts) == 1 and not item.is_dir():
+                            raise ValueError("Invalid media directory entry.")
+                    elif item.is_dir():
+                        if name not in sql_parent_dirs:
+                            raise ValueError(
+                                "Unsupported directory in backup archive."
+                            )
+                    elif name != sql_member.filename:
+                        raise ValueError(
+                            "Unsupported file in backup archive."
+                        )
+
+                    if not item.is_dir():
+                        total_size += item.file_size
+
+                if max_size > 0 and total_size > max_size:
                     raise ValueError(
-                        "Password-protected backup ZIP files are not supported."
+                        "Backup archive exceeds the maximum "
+                        "allowed uncompressed size."
                     )
 
                 bad_member = archive.testzip()
@@ -530,6 +661,7 @@ class DatabaseBackupService:
                     item
                     for item in archive.infolist()
                     if not item.is_dir()
+                    and PurePosixPath(item.filename).parts[0].casefold() != "media"
                     and item.filename.lower().endswith(".sql")
                 ]
 
@@ -587,12 +719,110 @@ class DatabaseBackupService:
                 temp_sql.unlink(missing_ok=True)
 
     @classmethod
+    def _restore_media_from_zip(cls, backup_file: Path) -> bool:
+        """Restore media files when the ZIP contains a media directory."""
+
+        cls._validate_uploaded_backup(backup_file)
+
+        with zipfile.ZipFile(backup_file, "r") as archive:
+            media_members = [
+                item
+                for item in archive.infolist()
+                if PurePosixPath(item.filename).parts[0] == "media"
+            ]
+
+            # Legacy SQL-only backup: leave existing media untouched.
+            if not media_members:
+                return False
+
+            media_root = cls.get_media_dir()
+            media_parent = media_root.parent
+
+            media_parent.mkdir(parents=True, exist_ok=True)
+
+            if media_root.exists() and not media_root.is_dir():
+                raise RuntimeError("MEDIA_ROOT is not a directory.")
+
+            staging_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=".safiyolaundry-media-restore-",
+                    dir=media_parent,
+                )
+            )
+
+            old_media_dir = None
+
+            try:
+                # Extract the media directory into staging.
+                for item in media_members:
+                    relative_parts = PurePosixPath(item.filename).parts[1:]
+
+                    if not relative_parts:
+                        continue
+
+                    destination = staging_dir.joinpath(*relative_parts)
+
+                    if item.is_dir():
+                        destination.mkdir(parents=True, exist_ok=True)
+                        continue
+
+                    destination.parent.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+
+                    with archive.open(item, "r") as source:
+                        with destination.open("wb") as output:
+                            shutil.copyfileobj(
+                                source,
+                                output,
+                                length=1024 * 1024,
+                            )
+
+                # Move the current media directory aside.
+                if media_root.exists():
+                    old_media_dir = (
+                        media_parent
+                        / f".{media_root.name}.old-{uuid.uuid4().hex}"
+                    )
+
+                    os.replace(media_root, old_media_dir)
+
+                try:
+                    # Publish the restored media directory.
+                    os.replace(staging_dir, media_root)
+                    staging_dir = None
+
+                except Exception:
+                    # Restore the previous directory if publication fails.
+                    if (
+                        old_media_dir is not None
+                        and old_media_dir.exists()
+                        and not media_root.exists()
+                    ):
+                        os.replace(old_media_dir, media_root)
+                        old_media_dir = None
+
+                    raise
+
+                # Remove old media after successful publication.
+                if old_media_dir is not None:
+                    shutil.rmtree(old_media_dir, ignore_errors=True)
+
+                return True
+
+            finally:
+                if staging_dir is not None and staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+    @classmethod
     def restore_backup(cls, filename: str) -> bool:
         """
-        Restore a backup with automatic safety backup, migrations and rollback.
+        Restore a database and media backup with automatic safety backup,
+        migrations, and rollback.
 
-        If restoration or migrations fail, attempt to restore the original
-        database using the automatically created safety backup.
+        If restoration or migrations fail, attempt to restore both the
+        original database and media using the automatic safety backup.
         """
 
         from django.db import connections
@@ -626,15 +856,20 @@ class DatabaseBackupService:
         )
 
         try:
-            # 4. Restore selected backup and apply migrations.
+            # 4. Restore selected database and media.
             connections.close_all()
 
             try:
+                # Restore database.
                 cls._restore_zip_file(
                     backup_file,
                     config,
                     mysql,
                 )
+
+                # Restore media files.
+                # Legacy SQL-only backups leave existing media untouched.
+                cls._restore_media_from_zip(backup_file)
 
                 # Apply migrations required by the current application.
                 cls._run_pending_migrations()
@@ -644,45 +879,59 @@ class DatabaseBackupService:
                 return True
 
             except Exception as restore_error:
-
                 connections.close_all()
 
                 # 5. Selected restore or migration failed.
-                # Attempt to restore the original database.
+                # Attempt to restore the original database and media.
+                rollback_errors = []
+
+                # Roll back database independently.
                 try:
                     cls._restore_zip_file(
                         safety_backup_file,
                         config,
                         mysql,
                     )
+                except Exception as exc:
+                    rollback_errors.append(
+                        f"Database rollback failed: {exc}"
+                    )
 
-                    connections.close_all()
+                # Roll back media independently.
+                try:
+                    cls._restore_media_from_zip(
+                        safety_backup_file
+                    )
+                except Exception as exc:
+                    rollback_errors.append(
+                        f"Media rollback failed: {exc}"
+                    )
 
-                except Exception as rollback_error:
+                connections.close_all()
 
-                    connections.close_all()
-
-                    # Both restoration and rollback failed.
+                # 6. Report rollback failure.
+                if rollback_errors:
                     raise RuntimeError(
                         "Database restore failed. "
                         f"Restore error: {restore_error}. "
-                        "Automatic rollback also failed. "
-                        f"Rollback error: {rollback_error}. "
-                        "The safety backup is retained at: "
+                        "Automatic rollback was incomplete. "
+                        f"{' '.join(rollback_errors)}. "
+                        "Safety backup retained at: "
                         f"{safety_backup_filename}"
-                    ) from rollback_error
+                    ) from restore_error
 
-                # 6. Rollback succeeded.
+                # 7. Both database and media rollback succeeded.
                 raise RuntimeError(
                     "Database restore failed. "
-                    "The database was rolled back using the automatic "
-                    f"safety backup: {safety_backup_filename}. "
+                    "The original database and media were restored "
+                    "using the automatic safety backup: "
+                    f"{safety_backup_filename}. "
                     f"Restore error: {restore_error}"
                 ) from restore_error
 
         finally:
             connections.close_all()
-
+            
     @classmethod
     def delete_backup(cls, filename: str) -> bool:
         backup_file = cls.get_backup_file(filename)

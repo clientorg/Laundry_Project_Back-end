@@ -11,13 +11,22 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 from datetime import timedelta
 from decouple import config
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
-APP_DATA_DIR = Path(os.environ.get("APP_DATA_DIR", BASE_DIR))
+if os.environ.get("APP_DATA_DIR"):
+    APP_DATA_DIR = Path(os.environ["APP_DATA_DIR"])
+elif getattr(sys, "frozen", False):
+    APP_DATA_DIR = (
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / "SafiyoLaundry"
+    )
+else:
+    APP_DATA_DIR = BASE_DIR
 
 
 # Quick-start development settings - unsuitable for production
@@ -212,4 +221,4 @@ SPECTACULAR_SETTINGS = {
 
 # Media files (uploads)
 MEDIA_URL = "/media/"
-MEDIA_ROOT = APP_DATA_DIR / "media"
+MEDIA_ROOT = (APP_DATA_DIR / "media").resolve()
