@@ -722,6 +722,7 @@ def backend_environment():
         "DB_HOST": DB_HOST,
         "DB_PORT": str(DB_PORT),
         "APP_DATA_DIR": str(DATA),
+        "APP_STATIC_DIR": str(APP_DIR / "staticfiles"),
     }
 
 
