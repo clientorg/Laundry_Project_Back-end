@@ -520,7 +520,7 @@ class UnpaidCustomersReportView(APIView):
     def get(self, request):
         user = request.user
         search = request.query_params.get("search", "").strip()
-        
+
         customers_qs = _filter_by_org_branch(Customer.objects.all(), user)
         if search:
             customers_qs = customers_qs.filter(
