@@ -1,6 +1,13 @@
+import uuid
+from pathlib import Path
 from django.db import models
 from datetime import timedelta
 from django.utils import timezone
+
+def organization_logo_upload_to(instance, filename):
+    extension = Path(filename).suffix.lower()
+    unique_filename = f"{uuid.uuid4().hex}{extension}"
+    return f"organization_logos/{unique_filename}"
 
 
 # Create your models here.
@@ -24,6 +31,24 @@ class Organization(models.Model):
         default=0.00,
     )
     vat_registration_number = models.CharField(
+        max_length=50,
+        blank=True,
+        null=True,
+    )
+
+    logo = models.ImageField(
+        upload_to=organization_logo_upload_to,
+        blank=True,
+        null=True,
+    )
+
+    place = models.CharField(
+        max_length=150,
+        blank=True,
+        null=True,
+    )
+
+    cr_number = models.CharField(
         max_length=50,
         blank=True,
         null=True,

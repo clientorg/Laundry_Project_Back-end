@@ -46,27 +46,17 @@ def create_default_groups_for_org(user, organization):
     # permissions to exclude
     orgadmin_exclude = {"add_organization", "delete_organization"}
     admin_exclude = {
-        # user management (accounts app likely uses 'authuser' or 'user' codename; we exclude generic codenames)
-        "add_authuser",
-        "change_authuser",
-        "delete_authuser",
-        "view_authuser",
         "add_group",
         "change_group",
         "delete_group",
-        "view_group",
         "add_branch",
-        "change_branch",
         "delete_branch",
-        "view_branch",  # if branch perms exist
         "add_permission",
         "change_permission",
         "delete_permission",
         "view_permission",
         "add_organization",
-        "change_organization",
         "delete_organization",
-        "view_organization",
         "api_add_database_backup",
         "api_view_database_backup",
         "api_restore_database_backup",

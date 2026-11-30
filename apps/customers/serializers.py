@@ -11,6 +11,7 @@ from apps.organizations.mixins import OrgBranchAssignMixin
 
 # laundry model imports
 from .models import Customer, CustomerCategory
+from apps.organizations.models import Organization
 
 
 # customer category serializers
@@ -291,3 +292,26 @@ class CustomerSerializer(serializers.ModelSerializer, OrgBranchAssignMixin):
         user = request.user
         instance.updated_by = user
         return super().update(instance, validated_data)
+
+
+class CustomerImportSerializer(serializers.Serializer):
+    file = serializers.FileField(help_text="Excel (.xlsx) or CSV with columns: Name, Mobile No, Opening Balance")
+    country_code = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="Oman (+968)",
+        help_text="Applied to every row. Defaults to Oman (+968).",
+    )
+    organization = serializers.PrimaryKeyRelatedField(
+        queryset=Organization.objects.all(), required=False, allow_null=True
+    )
+    branches = serializers.PrimaryKeyRelatedField(
+        queryset=Organization.objects.all(), many=True, required=False
+    )
+    category = serializers.PrimaryKeyRelatedField(
+        queryset=CustomerCategory.objects.all(), required=False, allow_null=True
+    )
+    dry_run = serializers.BooleanField(
+        required=False, default=False,
+        help_text="Validate only; nothing is saved.",
+    )

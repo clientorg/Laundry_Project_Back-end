@@ -178,6 +178,75 @@ class GroupUnassignedPermissionsView(APIView):
         return Response(serializer.data)
 
 
+def get_organization_details(request, user):
+    organization = user.organization
+
+    if organization:
+        logo = organization.logo
+
+        return {
+            "organization_name": organization.name,
+            "organization_logo": (
+                request.build_absolute_uri(logo.url) if logo else None
+            ),
+            "organization_place": organization.place,
+            "organization_cr_number": organization.cr_number,
+            "organization_currency_code": organization.currency_code,
+            "organization_service_vat_percent": organization.service_vat_percent,
+            "organization_vat_registration_number": organization.vat_registration_number,
+            "organization_contact_mobile_number": organization.contact_mobile_number,
+            "is_org_user": True,
+            "is_branch_user": False,
+        }
+
+    branch = user.branches.select_related("parent").first()
+
+    if branch:
+        parent = branch.parent
+
+        logo = branch.logo or (parent.logo if parent else None)
+
+        return {
+            "organization_name": parent.name if parent else branch.name,
+            "organization_logo": (
+                request.build_absolute_uri(logo.url) if logo else None
+            ),
+            "organization_place": branch.place or (
+                parent.place if parent else None
+            ),
+            "organization_cr_number": branch.cr_number or (
+                parent.cr_number if parent else None
+            ),
+            "organization_currency_code": branch.currency_code or (
+                parent.currency_code if parent else None
+            ),
+            "organization_service_vat_percent": branch.service_vat_percent or (
+                parent.service_vat_percent if parent else None
+            ),
+            "organization_vat_registration_number": (
+                branch.vat_registration_number
+                or (parent.vat_registration_number if parent else None)
+            ),
+            "organization_contact_mobile_number": (
+                branch.contact_mobile_number
+                or (parent.contact_mobile_number if parent else None)
+            ),
+            "is_org_user": False,
+            "is_branch_user": True,
+        }
+
+    return {
+        "organization_name": None,
+        "organization_logo": None,
+        "organization_place": None,
+        "organization_cr_number": None,
+        "organization_currency_code": None,
+        "organization_service_vat_percent": None,
+        "organization_vat_registration_number": None,
+        "organization_contact_mobile_number": None,
+        "is_org_user": False,
+        "is_branch_user": False,
+    }
 class LoginAPIView(APIView):
     serializer_class = LoginSerializer
 
@@ -205,39 +274,7 @@ class LoginAPIView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        org = user.organization
-        currency_code = None
-        vat_percent = None
-        vat_registration_number = None
-        org_name = None
-        is_org_user = False
-
-        if org:
-            # Case 1: user has root organization
-            currency_code = org.currency_code
-            vat_percent = org.service_vat_percent
-            vat_registration_number = org.vat_registration_number
-            org_name = org.name
-            is_org_user = True
-
-        elif user.branches.exists():
-            # Case 2: user has branches
-            branch = user.branches.first()
-            if branch:
-                org_name = branch.name  # branch name
-                # Prefer branch values if available
-                currency_code = branch.currency_code or (
-                    branch.parent.currency_code if branch.parent else None
-                )
-                vat_percent = branch.service_vat_percent or (
-                    branch.parent.service_vat_percent if branch.parent else None
-                )
-                vat_registration_number = branch.vat_registration_number or (
-                    branch.parent.vat_registration_number if branch.parent else None
-                )
-                # If parent exists, prefer parent name as organization name
-                if branch.parent:
-                    org_name = branch.parent.name
+        organization_details = get_organization_details(request, user)
 
         refresh = RefreshToken.for_user(user)
 
@@ -255,14 +292,10 @@ class LoginAPIView(APIView):
                     ),
                     "email": user.email,
                     "groups": list(user.groups.values_list("id", flat=True)),
-                    "organization_name": org_name,
-                    "organization_currency_code": currency_code,
-                    "organization_service_vat_percent": vat_percent,
-                    "organization_vat_registration_number": vat_registration_number,
                     "branches": list(user.branches.values("id", "name")),
-                    "is_org_user": is_org_user,
                     "is_superuser": user.is_superuser,
                     "is_staff": user.is_staff,
+                    **organization_details,
                 },
             }
         )
@@ -283,13 +316,13 @@ class SuperAdminLoginAPIView(APIView):
 
         user = authenticate(request, username=username, password=password)
 
-        if not user.is_superuser:
+        if not user:
             return Response(
                 {"detail": "Invalid credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        if not user:
+        if not user.is_superuser:
             return Response(
                 {"detail": "Invalid credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
@@ -301,39 +334,7 @@ class SuperAdminLoginAPIView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        org = user.organization
-        currency_code = None
-        vat_percent = None
-        vat_registration_number = None
-        org_name = None
-        is_org_user = False
-
-        if org:
-            # Case 1: user has root organization
-            currency_code = org.currency_code
-            vat_percent = org.service_vat_percent
-            vat_registration_number = org.vat_registration_number
-            org_name = org.name
-            is_org_user = True
-
-        elif user.branches.exists():
-            # Case 2: user has branches
-            branch = user.branches.first()
-            if branch:
-                org_name = branch.name  # branch name
-                # Prefer branch values if available
-                currency_code = branch.currency_code or (
-                    branch.parent.currency_code if branch.parent else None
-                )
-                vat_percent = branch.service_vat_percent or (
-                    branch.parent.service_vat_percent if branch.parent else None
-                )
-                vat_registration_number = branch.vat_registration_number or (
-                     branch.parent.vat_registration_number if branch.parent else None
-                )
-                # If parent exists, prefer parent name as organization name
-                if branch.parent:
-                    org_name = branch.parent.name
+        organization_details = get_organization_details(request, user)
 
         refresh = RefreshToken.for_user(user)
 
@@ -351,14 +352,10 @@ class SuperAdminLoginAPIView(APIView):
                     ),
                     "email": user.email,
                     "groups": list(user.groups.values_list("id", flat=True)),
-                    "organization_name": org_name,
-                    "organization_currency_code": currency_code,
-                    "organization_service_vat_percent": vat_percent,
-                    "organization_vat_registration_number": vat_registration_number,
                     "branches": list(user.branches.values("id", "name")),
-                    "is_org_user": is_org_user,
                     "is_superuser": user.is_superuser,
                     "is_staff": user.is_staff,
+                    **organization_details,
                 },
             }
         )
@@ -371,39 +368,7 @@ class UserTokenDetailAPIView(APIView):
 
     def get(self, request):
         user = request.user
-        org = user.organization
-        currency_code = None
-        vat_percent = None
-        vat_registration_number = None
-        org_name = None
-        is_org_user = False
-
-        if org:
-            # Case 1: user has root organization
-            currency_code = org.currency_code
-            vat_percent = org.service_vat_percent
-            vat_registration_number = org.vat_registration_number
-            org_name = org.name
-            is_org_user = True
-
-        elif user.branches.exists():
-            # Case 2: user has branches
-            branch = user.branches.first()
-            if branch:
-                org_name = branch.name  # branch name
-                # Prefer branch values if available
-                currency_code = branch.currency_code or (
-                    branch.parent.currency_code if branch.parent else None
-                )
-                vat_percent = branch.service_vat_percent or (
-                    branch.parent.service_vat_percent if branch.parent else None
-                )
-                vat_registration_number = branch.vat_registration_number or (
-                    branch.parent.vat_registration_number if branch.parent else None
-                )
-                # If parent exists, prefer parent name as organization name
-                if branch.parent:
-                    org_name = branch.parent.name
+        organization_details = get_organization_details(request, user)
 
         return Response(
             {
@@ -416,14 +381,10 @@ class UserTokenDetailAPIView(APIView):
                 ),
                 "email": user.email,
                 "groups": list(user.groups.values_list("id", flat=True)),
-                "organization_name": org_name,
-                "organization_currency_code": currency_code,
-                "organization_service_vat_percent": vat_percent,
-                "organization_vat_registration_number": vat_registration_number,
                 "branches": list(user.branches.values("id", "name")),
-                "is_org_user": is_org_user,
                 "is_superuser": user.is_superuser,
                 "is_staff": user.is_staff,
+                **organization_details,
             },
             status=status.HTTP_200_OK,
         )

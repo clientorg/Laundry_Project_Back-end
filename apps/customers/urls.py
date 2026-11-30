@@ -9,6 +9,8 @@ from .views import (
     CustomerListCreateView,
     CustomerRetrieveUpdateDestroyView,
     CategoryCustomerListView,
+    CustomerImportView,
+    CustomerImportTemplateView
 )
 
 urlpatterns = [
@@ -35,4 +37,6 @@ urlpatterns = [
         name="customer-detail",
     ),
     path("categories/<int:pk>/customers/", CategoryCustomerListView.as_view(), name="category-customers"),
+    path("import/", CustomerImportView.as_view(), name="customer-import"),
+    path("import/template/", CustomerImportTemplateView.as_view(), name="customer-import-template"),
 ]
