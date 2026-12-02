@@ -8,7 +8,7 @@ from rest_framework import status, generics, permissions, filters
 from drf_spectacular.utils import extend_schema, OpenApiParameter
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
-from .services import parse_customer_file, import_customers, ImportFileError, build_sample_workbook, build_sample_csv, DEFAULT_COUNTRY_CODE
+from .services import CustomerPrioritySearchFilter, parse_customer_file, import_customers, ImportFileError, build_sample_workbook, build_sample_csv, DEFAULT_COUNTRY_CODE
 
 # laundry mixin imports
 from apps.organizations.mixins import OrgBranchQuerysetMixin
@@ -61,6 +61,30 @@ class CustomerCategoryRetrieveUpdateDestroyView(
         "DELETE": "customers.delete_customercategory",
     }
 
+@extend_schema(tags=["Customers"])
+class CustomerSearchView(
+    PermissionRequiredMixin,
+    OrgBranchQuerysetMixin,
+    generics.ListAPIView,
+):
+    queryset = Customer.objects.all()
+    serializer_class = CustomerSerializer
+
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [
+        permissions.IsAuthenticated,
+        HasAccessPermission,
+    ]
+
+    filter_backends = [CustomerPrioritySearchFilter]
+    search_fields = ["name", "mobile_number"]
+
+    permission_map = {
+        "GET": ["customers.view_customer", "orders.add_order"],
+    }
+
+    def get_queryset(self):
+        return super().get_queryset().order_by("-created_at")
 
 # customer views
 @extend_schema(tags=["Customers"])
@@ -72,7 +96,7 @@ class CustomerListCreateView(
     authentication_classes = [JWTAuthentication]
     permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
 
-    filter_backends = [filters.SearchFilter]
+    filter_backends = [CustomerPrioritySearchFilter]
     search_fields = ["name", "mobile_number", "customer_id"]
 
     permission_map = {

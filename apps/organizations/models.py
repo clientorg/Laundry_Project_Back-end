@@ -13,6 +13,11 @@ def organization_logo_upload_to(instance, filename):
 # Create your models here.
 class Organization(models.Model):
     name = models.CharField(max_length=255)
+    alternate_name = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+    )
     description = models.TextField(blank=True)
     address = models.TextField(blank=True, null=True)
     contact_name = models.CharField(max_length=255, blank=True, null=True)

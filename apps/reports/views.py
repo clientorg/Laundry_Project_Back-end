@@ -6,6 +6,7 @@ from django.db.models import Sum, Count, Q, F, Case, When
 from django.db.models.functions import TruncDate, Coalesce
 from django.db.models import DecimalField, ExpressionWrapper
 from django.utils import timezone
+from django.db.models import Case, When, Value, IntegerField
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -336,6 +337,24 @@ def _filter_by_org_branch(qs, user, org_field="organization", branch_field="bran
         return qs.filter(filters).distinct()
 
     return qs.none()
+
+def _search_customers_by_priority(queryset, search):
+    if not search:
+        return queryset
+
+    return queryset.filter(
+        Q(name__icontains=search)
+        | Q(mobile_number__icontains=search)
+        | Q(customer_id__icontains=search)
+    ).annotate(
+        search_priority=Case(
+            When(name__icontains=search, then=Value(0)),
+            When(mobile_number__icontains=search, then=Value(1)),
+            When(customer_id__icontains=search, then=Value(2)),
+            default=Value(3),
+            output_field=IntegerField(),
+        )
+    )
 
 
 # ----------------------------- Dashboard KPIs --------------------------------
@@ -766,15 +785,34 @@ class PnLReportView(APIView):
 @extend_schema(
     tags=["Reports: Customers"],
     summary="Customer List Report",
-    description="Full customer list with order totals, credit info, and last order date.",
+    description=(
+        "Full customer list with order totals, credit information, "
+        "and last order date. Search results prioritize name matches, "
+        "followed by mobile number and customer ID matches."
+    ),
     parameters=[
-        OpenApiParameter("from_date", OpenApiTypes.DATE, description="Filter by order date from"),
-        OpenApiParameter("to_date", OpenApiTypes.DATE, description="Filter by order date to"),
-        OpenApiParameter("category", OpenApiTypes.INT, description="Filter by customer category ID"),
+        OpenApiParameter(
+            "from_date",
+            OpenApiTypes.DATE,
+            description="Filter by order date from",
+        ),
+        OpenApiParameter(
+            "to_date",
+            OpenApiTypes.DATE,
+            description="Filter by order date to",
+        ),
+        OpenApiParameter(
+            "category",
+            OpenApiTypes.INT,
+            description="Filter by customer category ID",
+        ),
         OpenApiParameter(
             "search",
             OpenApiTypes.STR,
-            description="Search customers by name or mobile number",
+            description=(
+                "Search by customer name, mobile number, or customer ID. "
+                "Priority: name, mobile number, then customer ID."
+            ),
         ),
     ],
 )
@@ -795,10 +833,9 @@ class CustomerListReportView(APIView):
         if category_id:
             customers_qs = customers_qs.filter(category_id=category_id)
         if search:
-            customers_qs = customers_qs.filter(
-                Q(name__icontains=search)
-                | Q(mobile_number__icontains=search)
-                | Q(customer_id__icontains=search)
+            customers_qs = _search_customers_by_priority(
+                customers_qs,
+                search,
             )
 
         # Build order filter
@@ -833,6 +870,12 @@ class CustomerListReportView(APIView):
             ),
         ).select_related("category")
 
+        if search:
+            customers_qs = customers_qs.order_by(
+                "search_priority",
+                "-created_at",
+            )
+
         data = []
         for c in customers_qs:
             unpaid = max(Decimal("0"), (c.total_credit or 0) - (c.total_repaid or 0))
@@ -860,12 +903,19 @@ class CustomerListReportView(APIView):
 @extend_schema(
     tags=["Reports: Customers"],
     summary="Unpaid Customers Report",
-    description="Lists customers with outstanding (unpaid) credit balance > 0.",
+    description=(
+        "Lists customers with outstanding unpaid credit balance greater "
+        "than zero. Search results prioritize name matches, followed "
+        "by mobile number and customer ID matches."
+    ),
     parameters=[
         OpenApiParameter(
             "search",
             OpenApiTypes.STR,
-            description="Search customers by name or mobile number",
+            description=(
+                "Search by customer name, mobile number, or customer ID. "
+                "Priority: name, mobile number, then customer ID."
+            ),
         ),
     ],
 )
@@ -881,10 +931,9 @@ class UnpaidCustomersReportView(APIView):
 
         customers_qs = _filter_by_org_branch(Customer.objects.all(), user)
         if search:
-            customers_qs = customers_qs.filter(
-                Q(name__icontains=search)
-                | Q(mobile_number__icontains=search)
-                | Q(customer_id__icontains=search)
+            customers_qs = _search_customers_by_priority(
+                customers_qs,
+                search,
             )
 
         customers_qs = customers_qs.annotate(
@@ -909,7 +958,15 @@ class UnpaidCustomersReportView(APIView):
                 F("total_credit") - F("total_repaid"),
                 output_field=DecimalField(max_digits=12, decimal_places=3),
             )
-        ).filter(unpaid_balance__gt=0).select_related("category").order_by("-unpaid_balance")
+        ).filter(unpaid_balance__gt=0).select_related("category")
+
+        if search:
+            customers_qs = customers_qs.order_by(
+                "search_priority",
+                "-unpaid_balance",
+            )
+        else:
+            customers_qs = customers_qs.order_by("-unpaid_balance")
 
         data = []
         for c in customers_qs:
