@@ -28,6 +28,7 @@ class BranchSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "name",
+            "alternate_name",
             "description",
             "logo",
             "place",
@@ -116,6 +117,7 @@ class OrganizationSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "name",
+            "alternate_name",
             "description",
             "logo",
             "place",
@@ -254,6 +256,7 @@ class OrganizationSubscriptionSerializer(serializers.ModelSerializer):
             "id",
             "organization",
             "organization_name",
+            "organization_alternate_name",
             "plan",
             "plan_name",
             "started_at",
@@ -269,6 +272,9 @@ class OrganizationSubscriptionSerializer(serializers.ModelSerializer):
 
     def get_organization_name(self, obj):
         return obj.organization.name if obj.organization else None
+
+    def get_organization_name(self, obj):
+            return obj.organization.alternate_name if obj.organization else None
 
     def get_plan_name(self, obj):
         return obj.plan.name if obj.plan else None
@@ -339,6 +345,7 @@ class OrganizationSetupSerializer(serializers.Serializer):
 class OrganizationCreateSerializer(serializers.Serializer):
     # Organization
     name = serializers.CharField(max_length=255)
+    alternate_name = serializers.CharField(max_length=255, required=False, allow_blank=True, allow_null=True,)
     description = serializers.CharField(required=False, allow_blank=True)
     logo = serializers.ImageField(
         required=False,

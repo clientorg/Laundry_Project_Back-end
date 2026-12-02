@@ -186,6 +186,7 @@ def get_organization_details(request, user):
 
         return {
             "organization_name": organization.name,
+            "organization_alternate_name": organization.alternate_name,
             "organization_logo": (
                 request.build_absolute_uri(logo.url) if logo else None
             ),
@@ -207,7 +208,8 @@ def get_organization_details(request, user):
         logo = branch.logo or (parent.logo if parent else None)
 
         return {
-            "organization_name": parent.name if parent else branch.name,
+            "organization_name": branch.name or (parent.name if parent else None),
+            "organization_alternate_name": branch.alternate_name or (parent.alternate_name if parent else None),
             "organization_logo": (
                 request.build_absolute_uri(logo.url) if logo else None
             ),
@@ -237,6 +239,7 @@ def get_organization_details(request, user):
 
     return {
         "organization_name": None,
+        "organization_alternate_name": None,
         "organization_logo": None,
         "organization_place": None,
         "organization_cr_number": None,

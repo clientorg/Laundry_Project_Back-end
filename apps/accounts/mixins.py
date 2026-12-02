@@ -1,4 +1,5 @@
 from django.db import models
+from rest_framework.permissions import BasePermission, SAFE_METHODS
 
 # laundry model imports
 from .models import GroupDetail
@@ -42,8 +43,9 @@ class GroupOrgBranchAssignMixin:
                 setattr(detail, field, value)
 
         # Audit fields
-        if not created:  # only set on first create
+        if created or not detail.created_by:
             detail.created_by = user
+
         detail.updated_by = user
 
         detail.save()
@@ -79,27 +81,80 @@ class GroupOrgBranchAssignMixin:
         return group
 
 
+from django.db.models import Q
+
+
 class GroupOrgBranchQuerysetMixin:
     """
     Restricts Group queryset based on user's organization/branches.
 
-    - If user has an organization → include groups with that org in GroupDetail,
-      plus groups linked to its branches.
-    - If user only has branches → include groups with those branches in GroupDetail,
-      and also include is_global groups if you plan to add that later.
+    Organization users:
+        - Organization-level groups
+        - Groups linked to the organization's branches
+
+    Branch users:
+        - Groups linked to their branches
+        - Groups belonging to their parent organization
+
+    Other users:
+        - No groups
     """
 
     def get_queryset(self):
         user = self.request.user
         qs = super().get_queryset().select_related("detail")
 
+        # Organization user
         if user.organization:
             return qs.filter(
-                models.Q(detail__organization=user.organization)
-                | models.Q(detail__branches__parent=user.organization)
+                Q(detail__organization=user.organization)
+                | Q(detail__branches__parent=user.organization)
             ).distinct()
 
-        elif user.branches.exists():
-            return qs.filter(detail__branches__in=user.branches.all()).distinct()
+        # Branch user
+        branches = user.branches.all()
+
+        if branches.exists():
+            organization_ids = (
+                branches.exclude(parent__isnull=True)
+                .values_list("parent_id", flat=True)
+            )
+
+            return qs.filter(
+                Q(detail__branches__in=branches)
+                | Q(detail__organization_id__in=organization_ids)
+            ).distinct()
 
         return qs.none()
+
+class OrganizationGroupsReadOnlyForBranchUsers(BasePermission):
+    """
+    Branch users can view organization-level groups,
+    but cannot modify or delete them.
+    """
+
+    message = "You cannot modify organization-level roles."
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+
+        # Organization users retain their existing permissions.
+        if user.organization:
+            return True
+
+        # Only apply this restriction to branch users.
+        if not user.branches.exists():
+            return True
+
+        # Viewing is allowed.
+        if request.method in SAFE_METHODS:
+            return True
+
+        detail = getattr(obj, "detail", None)
+
+        # Organization-level groups are read-only for branch users.
+        if detail and detail.organization_id:
+            return False
+
+        # Branch-level groups retain their existing permissions.
+        return True

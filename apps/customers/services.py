@@ -1,9 +1,11 @@
 import csv
 import io
 from decimal import Decimal, InvalidOperation
+from django.db.models import Case, When, Value, IntegerField, Q
 
 from django.db import transaction
 from openpyxl import load_workbook
+from rest_framework import filters
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
 from .serializers import CustomerSerializer
@@ -23,6 +25,44 @@ HEADER_ALIASES = {
         "balance", "opening bal",
     },
 }
+
+class CustomerPrioritySearchFilter(filters.SearchFilter):
+
+    def filter_queryset(self, request, queryset, view):
+        # First apply normal DRF search filtering
+        queryset = super().filter_queryset(request, queryset, view)
+
+        search_terms = self.get_search_terms(request)
+
+        if not search_terms:
+            return queryset
+
+        # Define priority order, considering only fields enabled in the view
+        priority_fields = [
+            field
+            for field in ("name", "mobile_number", "customer_id")
+            if field in view.search_fields
+        ]
+
+        conditions = []
+
+        for priority, field in enumerate(priority_fields):
+            field_query = Q()
+
+            for term in search_terms:
+                field_query |= Q(**{f"{field}__icontains": term})
+
+            conditions.append(
+                When(field_query, then=Value(priority))
+            )
+
+        return queryset.annotate(
+            search_priority=Case(
+                *conditions,
+                default=Value(len(priority_fields)),
+                output_field=IntegerField(),
+            )
+        ).order_by("search_priority", "-created_at")
 
 
 class ImportFileError(Exception):

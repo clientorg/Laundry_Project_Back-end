@@ -1,11 +1,13 @@
 from django.db.models import Q
 from django.utils import timezone
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ObjectDoesNotExist
 from django.contrib.auth.models import Permission, Group
 from django.contrib.auth.hashers import make_password
 
 # package imports
 from rest_framework import serializers
+from rest_framework.fields import empty
 from rest_framework.exceptions import ValidationError
 from drf_spectacular.utils import extend_schema_field
 
@@ -191,10 +193,35 @@ class GroupSerializer(serializers.ModelSerializer, GroupOrgBranchAssignMixin):
     permissions = serializers.PrimaryKeyRelatedField(
         many=True, queryset=Permission.objects.all()
     )
+    is_read_only = serializers.SerializerMethodField()
 
     class Meta:
         model = Group
-        fields = ["id", "name", "detail", "permissions"]
+        fields = ["id", "name", "detail", "permissions", "is_read_only"]
+
+    def get_is_read_only(self, obj):
+        request = self.context.get("request")
+
+        if not request or not request.user.is_authenticated:
+            return False
+
+        user = request.user
+
+        # Organization users can manage their roles.
+        if user.organization:
+            return False
+
+        # Only branch users need this restriction.
+        if not user.branches.exists():
+            return False
+
+        try:
+            detail = obj.detail
+        except ObjectDoesNotExist:
+            return False
+
+        # Organization-level roles are read-only for branch users.
+        return detail.organization_id is not None
 
     def to_representation(self, instance):
         representation = super().to_representation(instance)
@@ -211,6 +238,73 @@ class GroupSerializer(serializers.ModelSerializer, GroupOrgBranchAssignMixin):
 
         representation["permissions"] = list(filtered_permissions)
         return representation
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        request = self.context.get("request")
+
+        if not request or not request.user.is_authenticated:
+            return attrs
+
+        user = request.user
+        detail_data = attrs.get("detail") or {}
+
+        requested_org = detail_data.get("organization", empty)
+        requested_branches = detail_data.get("branches", empty)
+
+        # Organization users can only assign groups
+        # to their own organization and its branches.
+        if user.organization:
+
+            if (
+                requested_org is not empty
+                and requested_org is not None
+                and requested_org != user.organization
+            ):
+                raise serializers.ValidationError({
+                    "detail": "You cannot assign roles to another organization."
+                })
+
+            if requested_branches is not empty:
+                invalid_branches = [
+                    branch
+                    for branch in requested_branches
+                    if branch.parent_id != user.organization_id
+                ]
+
+                if invalid_branches:
+                    raise serializers.ValidationError({
+                        "detail": "You can only assign roles to branches belonging to your organization."
+                    })
+
+        # Branch users cannot create or convert groups
+        # into organization-level groups.
+        elif user.branches.exists():
+
+            if requested_org is not empty and requested_org is not None:
+                raise serializers.ValidationError({
+                    "detail": "Branch users cannot assign organization-level roles."
+                })
+
+            if requested_branches is not empty:
+                allowed_branch_ids = set(
+                    user.branches.values_list("id", flat=True)
+                )
+
+                requested_branch_ids = {
+                    branch.id for branch in requested_branches
+                }
+
+                if (
+                    not requested_branch_ids
+                    or not requested_branch_ids.issubset(allowed_branch_ids)
+                ):
+                    raise serializers.ValidationError({
+                        "detail": "You can only assign roles to your assigned branches."
+                    })
+
+        return attrs
 
     def create(self, validated_data):
         detail_data = validated_data.pop("detail", None)
