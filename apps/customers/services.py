@@ -29,7 +29,7 @@ HEADER_ALIASES = {
 class CustomerPrioritySearchFilter(filters.SearchFilter):
 
     def filter_queryset(self, request, queryset, view):
-        # First apply normal DRF search filtering
+        # Apply normal DRF search filtering first
         queryset = super().filter_queryset(request, queryset, view)
 
         search_terms = self.get_search_terms(request)
@@ -37,7 +37,9 @@ class CustomerPrioritySearchFilter(filters.SearchFilter):
         if not search_terms:
             return queryset
 
-        # Define priority order, considering only fields enabled in the view
+        search_query = " ".join(search_terms)
+
+        # Respect the fields configured in each view
         priority_fields = [
             field
             for field in ("name", "mobile_number", "customer_id")
@@ -46,20 +48,34 @@ class CustomerPrioritySearchFilter(filters.SearchFilter):
 
         conditions = []
 
-        for priority, field in enumerate(priority_fields):
-            field_query = Q()
+        # Match strength: exact > starts with > contains
+        match_types = [
+            "iexact",
+            "istartswith",
+            "icontains",
+        ]
 
-            for term in search_terms:
-                field_query |= Q(**{f"{field}__icontains": term})
+        for match_priority, lookup in enumerate(match_types):
+            for field_priority, field in enumerate(priority_fields):
 
-            conditions.append(
-                When(field_query, then=Value(priority))
-            )
+                conditions.append(
+                    When(
+                        **{
+                            f"{field}__{lookup}": search_query
+                        },
+                        then=Value(
+                            match_priority * len(priority_fields)
+                            + field_priority
+                        ),
+                    )
+                )
 
         return queryset.annotate(
             search_priority=Case(
                 *conditions,
-                default=Value(len(priority_fields)),
+                default=Value(
+                    len(match_types) * len(priority_fields)
+                ),
                 output_field=IntegerField(),
             )
         ).order_by("search_priority", "-created_at")

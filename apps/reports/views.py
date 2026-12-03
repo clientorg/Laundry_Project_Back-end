@@ -348,13 +348,25 @@ def _search_customers_by_priority(queryset, search):
         | Q(customer_id__icontains=search)
     ).annotate(
         search_priority=Case(
-            When(name__icontains=search, then=Value(0)),
-            When(mobile_number__icontains=search, then=Value(1)),
-            When(customer_id__icontains=search, then=Value(2)),
-            default=Value(3),
+            # 1. Exact matches
+            When(name__iexact=search, then=Value(0)),
+            When(mobile_number__iexact=search, then=Value(1)),
+            When(customer_id__iexact=search, then=Value(2)),
+
+            # 2. Starts-with matches
+            When(name__istartswith=search, then=Value(3)),
+            When(mobile_number__istartswith=search, then=Value(4)),
+            When(customer_id__istartswith=search, then=Value(5)),
+
+            # 3. Contains matches
+            When(name__icontains=search, then=Value(6)),
+            When(mobile_number__icontains=search, then=Value(7)),
+            When(customer_id__icontains=search, then=Value(8)),
+
+            default=Value(9),
             output_field=IntegerField(),
         )
-    )
+    ).order_by("search_priority", "-created_at")
 
 
 # ----------------------------- Dashboard KPIs --------------------------------
