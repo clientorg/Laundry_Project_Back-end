@@ -203,36 +203,20 @@ def get_organization_details(request, user):
     branch = user.branches.select_related("parent").first()
 
     if branch:
-        parent = branch.parent
-
-        logo = branch.logo or (parent.logo if parent else None)
+        logo = branch.logo
 
         return {
-            "organization_name": branch.name or (parent.name if parent else None),
-            "organization_alternate_name": branch.alternate_name or (parent.alternate_name if parent else None),
+            "organization_name": branch.name,
+            "organization_alternate_name": branch.alternate_name,
             "organization_logo": (
                 request.build_absolute_uri(logo.url) if logo else None
             ),
-            "organization_place": branch.place or (
-                parent.place if parent else None
-            ),
-            "organization_cr_number": branch.cr_number or (
-                parent.cr_number if parent else None
-            ),
-            "organization_currency_code": branch.currency_code or (
-                parent.currency_code if parent else None
-            ),
-            "organization_service_vat_percent": branch.service_vat_percent or (
-                parent.service_vat_percent if parent else None
-            ),
-            "organization_vat_registration_number": (
-                branch.vat_registration_number
-                or (parent.vat_registration_number if parent else None)
-            ),
-            "organization_contact_mobile_number": (
-                branch.contact_mobile_number
-                or (parent.contact_mobile_number if parent else None)
-            ),
+            "organization_place": branch.place,
+            "organization_cr_number": branch.cr_number,
+            "organization_currency_code": branch.currency_code,
+            "organization_service_vat_percent": branch.service_vat_percent,
+            "organization_vat_registration_number": branch.vat_registration_number,
+            "organization_contact_mobile_number": branch.contact_mobile_number,
             "is_org_user": False,
             "is_branch_user": True,
         }
