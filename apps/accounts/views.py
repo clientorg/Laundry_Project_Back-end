@@ -196,6 +196,7 @@ def get_organization_details(request, user):
             "organization_service_vat_percent": organization.service_vat_percent,
             "organization_vat_registration_number": organization.vat_registration_number,
             "organization_contact_mobile_number": organization.contact_mobile_number,
+            "organization_mark_as_ready": organization.mark_as_ready,
             "is_org_user": True,
             "is_branch_user": False,
         }
@@ -217,6 +218,7 @@ def get_organization_details(request, user):
             "organization_service_vat_percent": branch.service_vat_percent,
             "organization_vat_registration_number": branch.vat_registration_number,
             "organization_contact_mobile_number": branch.contact_mobile_number,
+            "organization_mark_as_ready": branch.mark_as_ready,
             "is_org_user": False,
             "is_branch_user": True,
         }
@@ -231,6 +233,7 @@ def get_organization_details(request, user):
         "organization_service_vat_percent": None,
         "organization_vat_registration_number": None,
         "organization_contact_mobile_number": None,
+        "organization_mark_as_ready": True,
         "is_org_user": False,
         "is_branch_user": False,
     }
