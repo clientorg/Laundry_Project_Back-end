@@ -369,6 +369,36 @@ def _search_customers_by_priority(queryset, search):
     ).order_by("search_priority", "-created_at")
 
 
+def _get_customer_credit_details(customer):
+    zero = Decimal("0.000")
+
+    opening_due = customer.opening_due or zero
+    opening_due_received = customer.opening_due_received or zero
+    total_credit = customer.total_credit or zero
+    credit_repaid = customer.total_repaid or zero
+    credit_limit = customer.credit_limit or zero
+
+    credit_used = max(
+        zero,
+        opening_due
+        - opening_due_received
+        + total_credit
+        - credit_repaid,
+    )
+
+    credit_remaining = credit_limit - credit_used
+
+    return {
+        "opening_due": float(opening_due),
+        "opening_due_received": float(opening_due_received),
+        "credit_limit": float(credit_limit),
+        "total_credit": float(total_credit),
+        "credit_repaid": float(credit_repaid),
+        "credit_used": float(credit_used),
+        "credit_remaining": float(credit_remaining),
+        "unpaid_balance": float(credit_used),
+    }
+
 # ----------------------------- Dashboard KPIs --------------------------------
 
 @extend_schema(
@@ -890,7 +920,6 @@ class CustomerListReportView(APIView):
 
         data = []
         for c in customers_qs:
-            unpaid = max(Decimal("0"), (c.total_credit or 0) - (c.total_repaid or 0))
             data.append({
                 "id": c.id,
                 "customer_id": c.customer_id,
@@ -898,12 +927,9 @@ class CustomerListReportView(APIView):
                 "mobile": f"{c.country_code or ''}{c.mobile_number or ''}",
                 "email": c.email,
                 "category": {"id": c.category.id, "name": c.category.name} if c.category else None,
-                "credit_limit": float(c.credit_limit or 0),
+                **_get_customer_credit_details(c),
                 "total_orders": c.total_orders,
                 "total_amount": float(c.total_amount or 0),
-                "credit_used": float(c.total_credit or 0),
-                "credit_repaid": float(c.total_repaid or 0),
-                "unpaid_balance": float(unpaid),
                 "is_active": c.is_active,
             })
 
@@ -937,6 +963,7 @@ class UnpaidCustomersReportView(APIView):
 
     permission_map = {"GET": "customers.view_customer"}
 
+    @extend_schema(responses={200: UnpaidCustomersReportResponseSerializer})
     def get(self, request):
         user = request.user
         search = request.query_params.get("search", "").strip()
@@ -949,6 +976,16 @@ class UnpaidCustomersReportView(APIView):
             )
 
         customers_qs = customers_qs.annotate(
+            opening_due_amount=Coalesce(
+                "opening_due",
+                Decimal("0.000"),
+                output_field=DecimalField(max_digits=12, decimal_places=3),
+            ),
+            opening_due_received_amount=Coalesce(
+                "opening_due_received",
+                Decimal("0.000"),
+                output_field=DecimalField(max_digits=12, decimal_places=3),
+            ),
             total_credit=Coalesce(
                 Sum(
                     "orders__payments__received_amount",
@@ -967,7 +1004,10 @@ class UnpaidCustomersReportView(APIView):
             ),
         ).annotate(
             unpaid_balance=ExpressionWrapper(
-                F("total_credit") - F("total_repaid"),
+                F("opening_due_amount")
+                - F("opening_due_received_amount")
+                + F("total_credit")
+                - F("total_repaid"),
                 output_field=DecimalField(max_digits=12, decimal_places=3),
             )
         ).filter(unpaid_balance__gt=0).select_related("category")
@@ -989,10 +1029,7 @@ class UnpaidCustomersReportView(APIView):
                 "mobile": f"{c.country_code or ''}{c.mobile_number or ''}",
                 "email": c.email,
                 "category": {"id": c.category.id, "name": c.category.name} if c.category else None,
-                "credit_limit": float(c.credit_limit or 0),
-                "credit_used": float(c.total_credit or 0),
-                "credit_repaid": float(c.total_repaid or 0),
-                "unpaid_balance": float(c.unpaid_balance),
+                **_get_customer_credit_details(c),
             })
 
         total_unpaid = sum(r["unpaid_balance"] for r in data)

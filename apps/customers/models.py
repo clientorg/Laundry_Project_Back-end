@@ -92,6 +92,13 @@ class Customer(models.Model):
         blank=True,
         help_text="Opening outstanding amount for this customer.",
     )
+    opening_due_received = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=0.000,
+        blank=True,
+        help_text="Amount already received against the opening due.",
+    )
     credit_limit = models.DecimalField(
         max_digits=12,
         decimal_places=3,
@@ -170,7 +177,8 @@ class Customer(models.Model):
             or 0
         )
         opening_due = self.opening_due or 0
-        return max(0, opening_due + credit - repayment)
+        opening_due_received = self.opening_due_received or 0
+        return max(0, opening_due - opening_due_received + credit - repayment)
 
     def credit_remaining(self):
         credit_limit = self.credit_limit or 0
