@@ -606,7 +606,6 @@ class UnpaidCustomersReportView(APIView):
 
     permission_map = {"GET": "customers.view_customer"}
 
-    @extend_schema(responses={200: UnpaidCustomersReportResponseSerializer})
     def get(self, request):
         user = request.user
         search = request.query_params.get("search", "").strip()
