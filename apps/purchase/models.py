@@ -84,6 +84,7 @@ class SupplierMaster(models.Model):
 
     # UPDATED: FK → CharField
     country = models.CharField(max_length=100, null=True, blank=True)
+    vatin = models.CharField(max_length=50, null=True, blank=True)
 
     is_active = models.BooleanField(default=True)
 
@@ -1152,6 +1153,13 @@ class ACC_TRAN_DETA(models.Model):
 
 # ----------------------- Purchase Invoice Header -----------------------
 class PurchaseInvoice(models.Model):
+    ENTRY_TYPE_CHOICES = [
+        ("purchase", "Purchase"),
+        ("purchase_return", "Purchase Return"),
+        ("material_consumption", "Material Consumption"),
+        ("damage", "Damage"),
+    ]
+
     STATUS_CHOICES = [
         ("draft", "Draft"),
         ("pending", "Pending"),
@@ -1160,6 +1168,11 @@ class PurchaseInvoice(models.Model):
     ]
 
     invoice_no = models.CharField(max_length=50, unique=True, editable=False)
+    entry_type = models.CharField(
+        max_length=30,
+        choices=ENTRY_TYPE_CHOICES,
+        default="purchase",
+    )
     supplier = models.ForeignKey(
         SupplierMaster, null=True, blank=True, on_delete=models.SET_NULL,
         related_name="purchase_invoices"
@@ -1210,13 +1223,20 @@ class PurchaseInvoice(models.Model):
 
     def save(self, *args, **kwargs):
         if not self.invoice_no:
+            prefix_map = {
+                "purchase": "PIV",
+                "purchase_return": "PRT",
+                "material_consumption": "RMC",
+                "damage": "DAM",
+            }
+            prefix = prefix_map.get(self.entry_type, "PIV")
             last = PurchaseInvoice.objects.order_by("-id").first()
             next_id = (last.id + 1) if last else 1
-            self.invoice_no = f"PIV{next_id:05d}"
+            self.invoice_no = f"{prefix}{next_id:05d}"
         super().save(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.invoice_no} - {self.supplier}"
+        return f"{self.invoice_no} - {self.supplier or self.get_entry_type_display()}"
 
 
 # ----------------------- Purchase Invoice Line -----------------------
@@ -1270,3 +1290,70 @@ class PurchaseInvoiceLine(models.Model):
 
     def __str__(self):
         return f"{self.invoice.invoice_no} - {self.item} x {self.qty}"
+
+
+# ----------------------- Supplier Payment -----------------------
+class SupplierPayment(models.Model):
+    payment_no = models.CharField(max_length=50, unique=True, editable=False)
+    supplier = models.ForeignKey(
+        SupplierMaster,
+        on_delete=models.PROTECT,
+        related_name="supplier_payments",
+    )
+    purchase_invoice = models.ForeignKey(
+        PurchaseInvoice,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="supplier_payments",
+    )
+    payment_date = models.DateField(default=timezone.localdate)
+    amount = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    paymode = models.CharField(max_length=50, default="Cash")
+    reference_no = models.CharField(max_length=100, blank=True, null=True)
+    narration = models.TextField(blank=True, null=True)
+    is_active = models.BooleanField(default=True)
+
+    organization = models.ForeignKey(
+        Organization,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="supplier_payments_org",
+    )
+    branches = models.ManyToManyField(
+        Organization,
+        blank=True,
+        related_name="supplier_payments_branches",
+    )
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="supplier_payments_created",
+    )
+    updated_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="supplier_payments_updated",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Supplier Payment"
+        verbose_name_plural = "Supplier Payments"
+        ordering = ["-payment_date", "-created_at"]
+
+    def save(self, *args, **kwargs):
+        if not self.payment_no:
+            last = SupplierPayment.objects.order_by("-id").first()
+            next_id = (last.id + 1) if last else 1
+            self.payment_no = f"SPY{next_id:05d}"
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.payment_no} - {self.supplier} - {self.amount}"

@@ -3,9 +3,10 @@ from decimal import Decimal
 
 from django.db.models import OuterRef, Subquery
 from django.core.exceptions import FieldDoesNotExist
-from django.db.models import Sum, Count, Q, F
+from django.db.models import Sum, Count, Q, F, Case, When
 from django.db.models.functions import TruncDate, Coalesce
 from django.db.models import DecimalField, ExpressionWrapper
+from django.utils import timezone
 from django.db.models import Case, When, Value, IntegerField
 
 from rest_framework.views import APIView
@@ -17,10 +18,281 @@ from drf_spectacular.types import OpenApiTypes
 
 from apps.accounts.permissions import HasAccessPermission, PermissionRequiredMixin
 from apps.organizations.mixins import OrgBranchQuerysetMixin
-from apps.orders.models import Order, OrderPayment
+from apps.organizations.models import Organization
+from apps.orders.models import Order, OrderItem, OrderPayment
 from apps.customers.models import Customer, CustomerPayment
 from apps.expenses.models import Expense
-from apps.purchase.models import PurchaseInvoice
+from apps.purchase.models import (
+    ACC_TRAN_DETA,
+    ACCT_MAST,
+    PurchaseInvoice,
+    SupplierMaster,
+    SupplierPayment,
+)
+
+
+def _resolve_branch_filter(request, user):
+    """
+    For OrgAdmin users (`user.organization` set), allow filtering reports by a
+    specific child branch via `?branch=<id>`. Returns the Branch Organization
+    instance or None.
+    """
+    branch_id = request.query_params.get("branch")
+    if not branch_id:
+        return None
+    if user.organization:
+        return Organization.objects.filter(
+            id=branch_id, parent=user.organization
+        ).first()
+    if user.branches.exists():
+        return user.branches.filter(id=branch_id).first()
+    return None
+
+
+def _get_company_header(request, user, branch_obj=None):
+    """Build printable company & branch header using configured Org / Branch fields (read-only)."""
+    org = user.organization
+    branch = branch_obj
+
+    if not org:
+        branch = branch_obj or user.branches.select_related("parent").first()
+        org = branch.parent if (branch and branch.parent) else branch
+
+    active_entity = branch or org
+    logo = None
+    if branch and branch.logo:
+        logo = request.build_absolute_uri(branch.logo.url)
+    elif org and org.logo:
+        logo = request.build_absolute_uri(org.logo.url)
+
+    if branch:
+        branch_label = branch.name
+    elif user.organization:
+        branch_label = "All Branches"
+    else:
+        branch_names = list(user.branches.values_list("name", flat=True))
+        branch_label = ", ".join(branch_names) if branch_names else (org.name if org else "Head Office")
+
+    def _pick(field, default=""):
+        val = getattr(active_entity, field, None) if active_entity else None
+        if not val and org:
+            val = getattr(org, field, None)
+        return val or default
+
+    return {
+        "name": org.name if org else (branch.name if branch else ""),
+        "name_ar": "",
+        "logo": logo,
+        "cr_number": _pick("cr_number"),
+        "place": _pick("place"),
+        "country": _pick("country"),
+        "address": _pick("address"),
+        "mobile": _pick("contact_mobile_number"),
+        "email": _pick("contact_email"),
+        "vat_registration_number": _pick("vat_registration_number"),
+        "currency_code": _pick("currency_code", "OMR"),
+        "branch_id": branch.id if branch else None,
+        "branch_name": branch_label,
+        "generated_by": user.username,
+        "generated_at": timezone.localtime(timezone.now()).strftime("%d/%m/%Y %I:%M %p"),
+    }
+
+
+def _expense_ex_vat_expr(D0):
+    return Case(
+        When(amount_ex_vat__gt=0, then=F("amount_ex_vat")),
+        default=F("amount"),
+        output_field=DecimalField(max_digits=18, decimal_places=3),
+    )
+
+
+def _expense_inc_vat_expr(D0):
+    return Case(
+        When(total_incl_vat__gt=0, then=F("total_incl_vat")),
+        default=F("amount"),
+        output_field=DecimalField(max_digits=18, decimal_places=3),
+    )
+
+
+def _compute_cash_ledger(user, from_date, to_date, branch_obj=None):
+    """
+    Compute Opening Cash (up to day before `from_date`), period Cash In/Out
+    (including manual Cash A/C journal handovers/withdrawals in ACC_TRAN_DETA),
+    and Closing Cash (end of `to_date`). Guarantees Day D closing == Day D+1 opening.
+    """
+    D0 = Decimal("0.000")
+
+    orders_qs = _filter_by_org_branch(Order.objects.all(), user, branch_obj=branch_obj)
+    expenses_qs = _filter_by_org_branch(Expense.objects.filter(is_active=True), user, branch_obj=branch_obj)
+    purchases_qs = _filter_by_org_branch(
+        PurchaseInvoice.objects.filter(is_active=True).exclude(status__iexact="cancelled"),
+        user,
+        branch_obj=branch_obj,
+    )
+    supplier_payments_qs = _filter_by_org_branch(
+        SupplierPayment.objects.filter(is_active=True),
+        user,
+        branch_obj=branch_obj,
+    )
+    cash_accounts = _filter_by_org_branch(
+        ACCT_MAST.objects.filter(is_active=True, grpcode="ASSET", accname__icontains="cash"),
+        user,
+        branch_obj=branch_obj,
+    )
+    cash_tran_details = _filter_by_org_branch(
+        ACC_TRAN_DETA.objects.filter(is_active=True, account__in=cash_accounts),
+        user,
+        branch_obj=branch_obj,
+    )
+
+    # ── Prior balances strictly before from_date (Opening Cash) ────────
+    base_cash_opening = cash_accounts.aggregate(
+        t=Coalesce(Sum("opening_balance"), D0, output_field=DecimalField())
+    )["t"]
+    prior_cash_payments = OrderPayment.objects.filter(
+        order__in=orders_qs,
+        created_at__date__lt=from_date,
+    ).filter(
+        Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
+    ).aggregate(
+        t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField())
+    )["t"]
+    prior_cash_expenses = expenses_qs.filter(
+        expense_date__lt=from_date,
+        payment_mode__iexact="cash",
+    ).aggregate(
+        t=Coalesce(Sum(_expense_inc_vat_expr(D0)), D0, output_field=DecimalField())
+    )["t"]
+    prior_cash_purchases = purchases_qs.filter(
+        entry_type="purchase",
+        invoice_date__lt=from_date,
+        paymode__iexact="cash",
+    ).aggregate(
+        t=Coalesce(Sum("amount_inc_vat"), D0, output_field=DecimalField())
+    )["t"]
+    prior_cash_sup_pay = supplier_payments_qs.filter(
+        payment_date__lt=from_date,
+        paymode__iexact="cash",
+    ).aggregate(
+        t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
+    )["t"]
+    prior_cash_debits = cash_tran_details.filter(
+        voucher_date__lt=from_date,
+        dc_flag="Debit",
+    ).aggregate(
+        t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
+    )["t"]
+    prior_cash_credits = cash_tran_details.filter(
+        voucher_date__lt=from_date,
+        dc_flag="Credit",
+    ).aggregate(
+        t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
+    )["t"]
+
+    opening_cash = (
+        base_cash_opening
+        + prior_cash_payments
+        + prior_cash_debits
+        - prior_cash_credits
+        - prior_cash_expenses
+        - prior_cash_purchases
+        - prior_cash_sup_pay
+    )
+
+    # ── Period cash inflows & outflows [from_date .. to_date] ──────────
+    period_cash_payments = OrderPayment.objects.filter(
+        order__in=orders_qs,
+        created_at__date__gte=from_date,
+        created_at__date__lte=to_date,
+    ).filter(
+        Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
+    ).aggregate(
+        t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField())
+    )["t"]
+    period_cash_expenses = expenses_qs.filter(
+        expense_date__gte=from_date,
+        expense_date__lte=to_date,
+        payment_mode__iexact="cash",
+    ).aggregate(
+        t=Coalesce(Sum(_expense_inc_vat_expr(D0)), D0, output_field=DecimalField())
+    )["t"]
+    period_cash_purchases = purchases_qs.filter(
+        entry_type="purchase",
+        invoice_date__gte=from_date,
+        invoice_date__lte=to_date,
+        paymode__iexact="cash",
+    ).aggregate(
+        t=Coalesce(Sum("amount_inc_vat"), D0, output_field=DecimalField())
+    )["t"]
+    period_cash_sup_pay = supplier_payments_qs.filter(
+        payment_date__gte=from_date,
+        payment_date__lte=to_date,
+        paymode__iexact="cash",
+    ).aggregate(
+        t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
+    )["t"]
+
+    period_debits_qs = cash_tran_details.filter(
+        voucher_date__gte=from_date,
+        voucher_date__lte=to_date,
+        dc_flag="Debit",
+    ).select_related("acc_tran", "account")
+    period_credits_qs = cash_tran_details.filter(
+        voucher_date__gte=from_date,
+        voucher_date__lte=to_date,
+        dc_flag="Credit",
+    ).select_related("acc_tran", "account")
+
+    period_cash_debits = period_debits_qs.aggregate(
+        t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
+    )["t"]
+    period_cash_credits = period_credits_qs.aggregate(
+        t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
+    )["t"]
+
+    cash_handovers = [
+        {
+            "vrno": d.acc_tran.vrno if d.acc_tran else "",
+            "label": (
+                (d.acc_tran.paid_to if d.acc_tran and d.acc_tran.paid_to else None)
+                or d.remark
+                or (d.acc_tran.narration if d.acc_tran and d.acc_tran.narration else None)
+                or "Cash Handover / Withdrawal"
+            ),
+            "amount": float(d.amount or D0),
+        }
+        for d in period_credits_qs
+    ]
+    cash_additions = [
+        {
+            "vrno": d.acc_tran.vrno if d.acc_tran else "",
+            "label": (
+                d.remark
+                or (d.acc_tran.narration if d.acc_tran and d.acc_tran.narration else None)
+                or "Cash Addition / Receipt"
+            ),
+            "amount": float(d.amount or D0),
+        }
+        for d in period_debits_qs
+    ]
+
+    cash_in = period_cash_payments + period_cash_debits
+    cash_out = period_cash_expenses + period_cash_purchases + period_cash_sup_pay + period_cash_credits
+    closing_cash = opening_cash + cash_in - cash_out
+
+    return {
+        "opening_cash": opening_cash,
+        "period_cash_payments": period_cash_payments,
+        "period_cash_debits": period_cash_debits,
+        "period_cash_credits": period_cash_credits,
+        "period_cash_expenses": period_cash_expenses,
+        "period_cash_supplier_payments": period_cash_purchases + period_cash_sup_pay,
+        "cash_handovers": cash_handovers,
+        "cash_additions": cash_additions,
+        "cash_in": cash_in,
+        "cash_out": cash_out,
+        "closing_cash": closing_cash,
+    }
 
 
 def _parse_date(value, fallback):
@@ -33,15 +305,14 @@ def _parse_date(value, fallback):
         return fallback
 
 
-def _filter_by_org_branch(qs, user, org_field="organization", branch_field="branches"):
+def _filter_by_org_branch(qs, user, org_field="organization", branch_field="branches", branch_obj=None):
     """
-    Mirrors OrgBranchQuerysetMixin logic for APIView querysets.
+    Mirrors OrgBranchQuerysetMixin logic for APIView querysets, with optional
+    `branch_obj` narrowing for OrgAdmin branch filtering.
+    """
+    if branch_obj is not None:
+        return qs.filter(**{branch_field: branch_obj}).distinct()
 
-    - Org user  → records belonging to that org OR any of its branches.
-    - Branch user → records assigned to those branches; also includes
-      is_global records scoped to the parent org (when the model has that field).
-    - Neither   → empty queryset.
-    """
     if user.organization:
         return qs.filter(
             Q(**{org_field: user.organization})
@@ -209,9 +480,10 @@ class DashboardKPIView(APIView):
         year_qs = orders_qs.filter(inward_date__gte=year_start)
 
         expenses_this_month = expenses_qs.filter(
-            expense_date__gte=month_start
+            is_active=True,
+            expense_date__gte=month_start,
         ).aggregate(
-            total=Coalesce(Sum("amount"), D0, output_field=DecimalField())
+            total=Coalesce(Sum(_expense_inc_vat_expr(D0)), D0, output_field=DecimalField())
         )["total"]
 
         # All-time unpaid credit scoped to the user's org/branch
@@ -391,17 +663,18 @@ class DashboardKPIView(APIView):
     tags=["Reports: P&L"],
     summary="Profit & Loss Report",
     description=(
-        "Detailed P&L for a date range.\n\n"
-        "**Sections returned:**\n"
-        "- `order_revenue` — gross revenue, base price, VAT collected, discounts, delivery charges\n"
-        "- `payment_collections` — breakdown by payment type (cash/card/upi/wallet/credit/repaid)\n"
-        "- `purchase_cost` — purchase invoices (ex-VAT, VAT, inc-VAT)\n"
-        "- `direct_expenses` — total expenses with per-category breakdown\n"
-        "- `summary` — total_income, purchase_cost, gross_profit, direct_expenses, net_profit, profit_margin_%"
+        "Detailed P&L for a date range matching client format.\n\n"
+        "**Parameters:**\n"
+        "- `from_date`, `to_date` (YYYY-MM-DD)\n"
+        "- `cogs_type`: `material_consumption` (default) or `purchase`\n\n"
+        "**P&L Statement (Without VAT):**\n"
+        "- Total Sales (Ex VAT) - Less COGS (Material Consumption or Purchase net of returns, Ex VAT) = Gross Profit\n"
+        "- Gross Profit - Total Expenses (by GL Expense A/C, Ex VAT) = Net Profit"
     ),
     parameters=[
         OpenApiParameter("from_date", OpenApiTypes.DATE, description="Start date (YYYY-MM-DD)"),
         OpenApiParameter("to_date", OpenApiTypes.DATE, description="End date (YYYY-MM-DD)"),
+        OpenApiParameter("cogs_type", OpenApiTypes.STR, description="COGS basis: material_consumption (default) or purchase"),
     ],
 )
 class PnLReportView(APIView):
@@ -415,16 +688,24 @@ class PnLReportView(APIView):
         today = date.today()
         from_date = _parse_date(request.query_params.get("from_date"), today.replace(day=1))
         to_date = _parse_date(request.query_params.get("to_date"), today)
+        cogs_type = (request.query_params.get("cogs_type") or "material_consumption").strip().lower()
+        if cogs_type not in ("material_consumption", "purchase"):
+            cogs_type = "material_consumption"
 
         D0 = Decimal("0.000")
+        branch_obj = _resolve_branch_filter(request, user)
 
-        orders_qs = _filter_by_org_branch(Order.objects.all(), user)
-        expenses_qs = _filter_by_org_branch(Expense.objects.all(), user)
-        purchase_qs = _filter_by_org_branch(PurchaseInvoice.objects.filter(is_active=True), user)
+        orders_qs = _filter_by_org_branch(Order.objects.all(), user, branch_obj=branch_obj)
+        expenses_qs = _filter_by_org_branch(Expense.objects.filter(is_active=True), user, branch_obj=branch_obj)
+        purchase_qs = _filter_by_org_branch(
+            PurchaseInvoice.objects.filter(is_active=True).exclude(status__iexact="cancelled"),
+            user,
+            branch_obj=branch_obj,
+        )
 
         period_orders = orders_qs.filter(inward_date__gte=from_date, inward_date__lte=to_date)
         period_expenses = expenses_qs.filter(expense_date__gte=from_date, expense_date__lte=to_date)
-        period_purchases = purchase_qs.filter(invoice_date__gte=from_date, invoice_date__lte=to_date)
+        period_invoices = purchase_qs.filter(invoice_date__gte=from_date, invoice_date__lte=to_date)
 
         # ── Order Revenue ──────────────────────────────────────────────
         revenue_data = period_orders.aggregate(
@@ -435,6 +716,7 @@ class PnLReportView(APIView):
             discount_given=Coalesce(Sum("discount_price"), D0, output_field=DecimalField()),
             delivery_charges=Coalesce(Sum("delivery_charge_price"), D0, output_field=DecimalField()),
         )
+        total_sales_ex_vat = (revenue_data["gross_revenue"] or D0) - (revenue_data["vat_collected"] or D0)
 
         # ── Payment Collections ────────────────────────────────────────
         payments_qs = OrderPayment.objects.filter(order__in=period_orders)
@@ -459,39 +741,111 @@ class PnLReportView(APIView):
             payment_collections["credit_given"] - payment_collections["credit_repaid"], 3
         )
 
-        # ── Purchase Cost ──────────────────────────────────────────────
-        purchase_data = period_purchases.aggregate(
+        # ── Purchase & Material Consumption Cost (Without VAT) ─────────
+        purchase_only = period_invoices.filter(entry_type="purchase")
+        return_only = period_invoices.filter(entry_type="purchase_return")
+        mat_cons_only = period_invoices.filter(entry_type="material_consumption")
+
+        purchase_data = purchase_only.aggregate(
             invoice_count=Count("id"),
             purchase_ex_vat=Coalesce(Sum("amount_ex_vat"), D0, output_field=DecimalField()),
             purchase_vat=Coalesce(Sum("vat_amount"), D0, output_field=DecimalField()),
             purchase_total=Coalesce(Sum("amount_inc_vat"), D0, output_field=DecimalField()),
         )
+        return_data = return_only.aggregate(
+            return_ex_vat=Coalesce(Sum("amount_ex_vat"), D0, output_field=DecimalField()),
+            return_vat=Coalesce(Sum("vat_amount"), D0, output_field=DecimalField()),
+            return_total=Coalesce(Sum("amount_inc_vat"), D0, output_field=DecimalField()),
+        )
+        mat_cons_data = mat_cons_only.aggregate(
+            count=Count("id"),
+            amount_ex_vat=Coalesce(Sum("amount_ex_vat"), D0, output_field=DecimalField()),
+            amount_inc_vat=Coalesce(Sum("amount_inc_vat"), D0, output_field=DecimalField()),
+        )
 
-        # ── Direct Expenses ────────────────────────────────────────────
+        net_purchase_ex_vat = (purchase_data["purchase_ex_vat"] or D0) - (return_data["return_ex_vat"] or D0)
+        mat_cons_ex_vat = mat_cons_data["amount_ex_vat"] or D0
+
+        if cogs_type == "purchase":
+            cogs_ex_vat = net_purchase_ex_vat
+            cogs_label = "PURCHASE"
+        else:
+            cogs_ex_vat = mat_cons_ex_vat
+            cogs_label = "MATERIAL CONSUMPTION"
+
+        # ── Direct Expenses (Without VAT, grouped by GL Account) ───────
         expense_data = period_expenses.aggregate(
             expense_count=Count("id"),
-            total_expenses=Coalesce(Sum("amount"), D0, output_field=DecimalField()),
-        )
-        expense_by_category = list(
-            period_expenses
-            .values("category__name")
-            .annotate(total=Coalesce(Sum("amount"), D0, output_field=DecimalField()))
-            .order_by("-total")
+            total_expenses_ex_vat=Coalesce(Sum(_expense_ex_vat_expr(D0)), D0, output_field=DecimalField()),
+            total_expenses_inc_vat=Coalesce(Sum(_expense_inc_vat_expr(D0)), D0, output_field=DecimalField()),
         )
 
-        # ── Summary ────────────────────────────────────────────────────
-        total_income = revenue_data["gross_revenue"] or D0
-        purchase_cost = purchase_data["purchase_total"] or D0
-        direct_expenses = expense_data["total_expenses"] or D0
-        gross_profit = total_income - purchase_cost
-        net_profit = gross_profit - direct_expenses
+        expense_by_gl = list(
+            period_expenses
+            .values("gl_account__acno", "gl_account__accname", "category__name")
+            .annotate(
+                total_ex_vat=Coalesce(Sum(_expense_ex_vat_expr(D0)), D0, output_field=DecimalField()),
+                total_inc_vat=Coalesce(Sum(_expense_inc_vat_expr(D0)), D0, output_field=DecimalField()),
+            )
+            .order_by("-total_ex_vat")
+        )
+
+        # Merge rows that share the same resolved account name
+        account_totals = {}
+        for r in expense_by_gl:
+            acno = r["gl_account__acno"]
+            acc_name = r["gl_account__accname"] or r["category__name"] or "Uncategorized Expense"
+            key = (acno, acc_name)
+            if key not in account_totals:
+                account_totals[key] = {
+                    "acno": acno,
+                    "account_name": acc_name,
+                    "amount_ex_vat": Decimal("0.000"),
+                    "amount_inc_vat": Decimal("0.000"),
+                }
+            account_totals[key]["amount_ex_vat"] += r["total_ex_vat"] or D0
+            account_totals[key]["amount_inc_vat"] += r["total_inc_vat"] or D0
+
+        expenses_by_account = [
+            {
+                "acno": item["acno"],
+                "account_name": item["account_name"],
+                "amount_ex_vat": float(item["amount_ex_vat"]),
+                "amount_inc_vat": float(item["amount_inc_vat"]),
+            }
+            for item in sorted(account_totals.values(), key=lambda x: x["amount_ex_vat"], reverse=True)
+        ]
+
+        # ── Summary (Without VAT per Sheet 6) ──────────────────────────
+        total_expenses_ex_vat = expense_data["total_expenses_ex_vat"] or D0
+        gross_profit = total_sales_ex_vat - cogs_ex_vat
+        net_profit = gross_profit - total_expenses_ex_vat
 
         return Response({
+            "company": _get_company_header(request, user, branch_obj=branch_obj),
             "period": {"from": str(from_date), "to": str(to_date)},
+            "cogs_type": cogs_type,
+            "cogs_label": cogs_label,
 
+            "pnl_statement": {
+                "total_sales_ex_vat": float(total_sales_ex_vat),
+                "cogs_ex_vat": float(cogs_ex_vat),
+                "material_consumption_ex_vat": float(mat_cons_ex_vat),
+                "net_purchase_ex_vat": float(net_purchase_ex_vat),
+                "gross_profit": float(gross_profit),
+                "total_expenses_ex_vat": float(total_expenses_ex_vat),
+                "expenses_by_account": expenses_by_account,
+                "net_profit": float(net_profit),
+                "profit_margin_percent": (
+                    round(float(net_profit / total_sales_ex_vat * 100), 2) if total_sales_ex_vat else 0.0
+                ),
+            },
+
+            # Backward-compatible sections
             "order_revenue": {
                 "total_orders": revenue_data["total_orders"],
                 "gross_revenue": float(revenue_data["gross_revenue"]),
+                "sales_ex_vat": float(total_sales_ex_vat),
                 "order_price": float(revenue_data["order_price"]),
                 "vat_collected": float(revenue_data["vat_collected"]),
                 "discount_given": float(revenue_data["discount_given"]),
@@ -502,32 +856,35 @@ class PnLReportView(APIView):
 
             "purchase_cost": {
                 "invoice_count": purchase_data["invoice_count"],
-                "amount_ex_vat": float(purchase_data["purchase_ex_vat"]),
-                "vat_amount": float(purchase_data["purchase_vat"]),
-                "amount_inc_vat": float(purchase_data["purchase_total"]),
+                "amount_ex_vat": float(net_purchase_ex_vat),
+                "vat_amount": float((purchase_data["purchase_vat"] or D0) - (return_data["return_vat"] or D0)),
+                "amount_inc_vat": float((purchase_data["purchase_total"] or D0) - (return_data["return_total"] or D0)),
+                "material_consumption_ex_vat": float(mat_cons_ex_vat),
             },
 
             "direct_expenses": {
                 "expense_count": expense_data["expense_count"],
-                "total_expenses": float(direct_expenses),
+                "total_expenses": float(total_expenses_ex_vat),
+                "total_expenses_inc_vat": float(expense_data["total_expenses_inc_vat"] or D0),
                 "by_category": [
                     {
-                        "category": r["category__name"] or "Uncategorized",
-                        "total": float(r["total"]),
+                        "category": item["account_name"],
+                        "acno": item["acno"],
+                        "total": item["amount_ex_vat"],
                     }
-                    for r in expense_by_category
+                    for item in expenses_by_account
                 ],
             },
 
             "summary": {
-                "total_income": float(total_income),
-                "purchase_cost": float(purchase_cost),
+                "total_income": float(total_sales_ex_vat),
+                "purchase_cost": float(cogs_ex_vat),
                 "gross_profit": float(gross_profit),
-                "direct_expenses": float(direct_expenses),
-                "total_cost": float(purchase_cost + direct_expenses),
+                "direct_expenses": float(total_expenses_ex_vat),
+                "total_cost": float(cogs_ex_vat + total_expenses_ex_vat),
                 "net_profit": float(net_profit),
                 "profit_margin_percent": (
-                    round(float(net_profit / total_income * 100), 2) if total_income else 0.0
+                    round(float(net_profit / total_sales_ex_vat * 100), 2) if total_sales_ex_vat else 0.0
                 ),
             },
         })
@@ -1328,9 +1685,7 @@ class DailyCashSummaryReportView(APIView):
         user = request.user
         today = date.today()
         target_date = _parse_date(
-            request.query_params.get("report_date")
-            or request.query_params.get("from_date")
-            or request.query_params.get("date"),
+            request.query_params.get("report_date") or request.query_params.get("from_date"),
             today,
         )
         D0 = Decimal("0.000")
@@ -1441,43 +1796,6 @@ class DailyCashSummaryReportView(APIView):
         ]
         expenses_total = sum(expense_map.values(), D0)
 
-        # ── Items / Services Sold breakdown (Z-Report style, read-only from OrderItem) ──
-        day_order_items = OrderItem.objects.filter(
-            order__in=orders_qs.filter(inward_date=target_date)
-        ).only("cloth_name", "cloth_arabic_name", "service_name", "quantity", "price", "total")
-
-        item_service_map = {}
-        items_sold_total_qty = 0
-        items_sold_total_amount = D0
-        for oi in day_order_items:
-            cname = (oi.cloth_name or "Item").strip()
-            car = (oi.cloth_arabic_name or "").strip()
-            sname = (oi.service_name or "General").strip()
-            key = (cname, car, sname)
-            qty = int(oi.quantity or 0)
-            amt = oi.total if (oi.total and oi.total > 0) else (oi.price or D0)
-            if key not in item_service_map:
-                item_service_map[key] = {"qty": 0, "amount": D0}
-            item_service_map[key]["qty"] += qty
-            item_service_map[key]["amount"] += amt
-            items_sold_total_qty += qty
-            items_sold_total_amount += amt
-
-        items_sold_list = [
-            {
-                "cloth_name": cname,
-                "cloth_arabic_name": car,
-                "service_name": sname,
-                "label": f"{cname} - {sname}" if sname else cname,
-                "qty": vals["qty"],
-                "amount": float(vals["amount"]),
-            }
-            for (cname, car, sname), vals in sorted(
-                item_service_map.items(),
-                key=lambda x: (-x[1]["amount"], x[0][0], x[0][2]),
-            )
-        ]
-
         # Match Sheet 5 formula: Cash & Visa Total - Supplier Payments - Expenses
         # Plus true Daily Cash Ledger Opening & Closing Balances (Audio 3)
         ledger = _compute_cash_ledger(user, target_date, target_date, branch_obj=branch_obj)
@@ -1513,11 +1831,6 @@ class DailyCashSummaryReportView(APIView):
             "cash_additions": {
                 "total": float(ledger["period_cash_debits"]),
                 "items": ledger["cash_additions"],
-            },
-            "items_sold": {
-                "total_qty": items_sold_total_qty,
-                "total_amount": float(items_sold_total_amount),
-                "items": items_sold_list,
             },
             "day_cash_in": float(ledger["cash_in"]),
             "day_cash_out": float(ledger["cash_out"]),

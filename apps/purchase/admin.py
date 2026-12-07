@@ -1610,3 +1610,46 @@ class ACCTRANDETAAdmin(admin.ModelAdmin):
             obj.created_by = request.user
         obj.updated_by = request.user
         super().save_model(request, obj, form, change)
+
+
+# -------------------- PURCHASE INVOICE & SUPPLIER PAYMENT ADMIN --------------------
+from .models import PurchaseInvoice, PurchaseInvoiceLine, SupplierPayment
+
+
+class PurchaseInvoiceLineInline(admin.TabularInline):
+    model = PurchaseInvoiceLine
+    extra = 0
+
+
+@admin.register(PurchaseInvoice)
+class PurchaseInvoiceAdmin(admin.ModelAdmin):
+    list_display = (
+        "invoice_no",
+        "entry_type",
+        "supplier",
+        "invoice_date",
+        "paymode",
+        "amount_ex_vat",
+        "vat_amount",
+        "amount_inc_vat",
+        "status",
+        "is_active",
+    )
+    list_filter = ("entry_type", "status", "is_active", "organization")
+    search_fields = ("invoice_no", "reference_no", "supplier__name", "narration")
+    inlines = [PurchaseInvoiceLineInline]
+
+
+@admin.register(SupplierPayment)
+class SupplierPaymentAdmin(admin.ModelAdmin):
+    list_display = (
+        "payment_no",
+        "supplier",
+        "payment_date",
+        "amount",
+        "paymode",
+        "reference_no",
+        "is_active",
+    )
+    list_filter = ("paymode", "is_active", "organization")
+    search_fields = ("payment_no", "supplier__name", "reference_no", "narration")

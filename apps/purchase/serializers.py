@@ -120,6 +120,7 @@ class SupplierMasterSerializer(OrgBranchAssignMixin, serializers.ModelSerializer
             "email",
             "address",
             "country",
+            "vatin",
             "is_active",
             "organization",
             "organization_name",
@@ -1648,12 +1649,14 @@ class PurchaseInvoiceLineSerializer(serializers.ModelSerializer):
 
 
 # ----------------------- Purchase Invoice Serializer -----------------------
-from .models import PurchaseInvoice
+from .models import PurchaseInvoice, SupplierPayment
 
 
 class PurchaseInvoiceSerializer(OrgBranchAssignMixin, serializers.ModelSerializer):
     lines = PurchaseInvoiceLineSerializer(many=True, required=False)
     supplier_name = serializers.SerializerMethodField()
+    supplier_code = serializers.SerializerMethodField()
+    vr_type_name = serializers.SerializerMethodField()
     organization_name = serializers.SerializerMethodField()
     branch_names = serializers.SerializerMethodField()
     created_by_name = serializers.SerializerMethodField()
@@ -1664,9 +1667,12 @@ class PurchaseInvoiceSerializer(OrgBranchAssignMixin, serializers.ModelSerialize
         fields = [
             "id",
             "invoice_no",
+            "entry_type",
             "supplier",
             "supplier_name",
+            "supplier_code",
             "vr_type",
+            "vr_type_name",
             "vat",
             "invoice_date",
             "due_date",
@@ -1706,6 +1712,14 @@ class PurchaseInvoiceSerializer(OrgBranchAssignMixin, serializers.ModelSerialize
         return obj.supplier.name if obj.supplier else None
 
     @extend_schema_field(serializers.CharField())
+    def get_supplier_code(self, obj):
+        return f"SUP{obj.supplier.id:04d}" if obj.supplier else None
+
+    @extend_schema_field(serializers.CharField())
+    def get_vr_type_name(self, obj):
+        return obj.vr_type.vrname if obj.vr_type else obj.get_entry_type_display()
+
+    @extend_schema_field(serializers.CharField())
     def get_organization_name(self, obj):
         return obj.organization.name if obj.organization else None
 
@@ -1721,11 +1735,51 @@ class PurchaseInvoiceSerializer(OrgBranchAssignMixin, serializers.ModelSerialize
     def get_updated_by_name(self, obj):
         return obj.updated_by.username if obj.updated_by else None
 
-    def create(self, validated_data):
-        from django.db import transaction
+    def validate(self, data):
+        entry_type = data.get(
+            "entry_type", getattr(self.instance, "entry_type", "purchase")
+        )
+        supplier = data.get("supplier", getattr(self.instance, "supplier", None))
+        if entry_type in ("purchase", "purchase_return") and not supplier:
+            raise serializers.ValidationError(
+                {"supplier": "Supplier is required for Purchase and Purchase Return entries."}
+            )
+        return data
+
+    def _recalculate_totals(self, invoice, fallback_ex_vat=None):
         from django.db.models import Sum
 
+        if invoice.lines.exists():
+            totals = invoice.lines.aggregate(
+                total_ex_vat=Sum("amount"),
+                total_vat=Sum("vat_amount"),
+            )
+            amount_ex_vat = totals["total_ex_vat"] or 0
+            vat_amount = totals["total_vat"] or 0
+        else:
+            amount_ex_vat = (
+                fallback_ex_vat
+                if fallback_ex_vat is not None
+                else (invoice.amount_ex_vat or 0)
+            )
+            vat_rate = (invoice.vat.vatper / 100) if invoice.vat else 0
+            vat_amount = amount_ex_vat * vat_rate
+
+        amount_inc_vat = amount_ex_vat + vat_amount
+        PurchaseInvoice.objects.filter(pk=invoice.pk).update(
+            amount_ex_vat=amount_ex_vat,
+            vat_amount=vat_amount,
+            amount_inc_vat=amount_inc_vat,
+        )
+        invoice.amount_ex_vat = amount_ex_vat
+        invoice.vat_amount = vat_amount
+        invoice.amount_inc_vat = amount_inc_vat
+
+    def create(self, validated_data):
+        from django.db import transaction
+
         lines_data = validated_data.pop("lines", [])
+        fallback_ex_vat = validated_data.get("amount_ex_vat", 0)
         validated_data = self.assign_org_branch_on_create(validated_data)
         branches = validated_data.pop("branches", [])
         user = self.context["request"].user
@@ -1742,29 +1796,14 @@ class PurchaseInvoiceSerializer(OrgBranchAssignMixin, serializers.ModelSerialize
                     created_by=user,
                     **line,
                 )
-            # Aggregate totals from lines
-            totals = invoice.lines.aggregate(
-                total_ex_vat=Sum("amount"),
-                total_vat=Sum("vat_amount"),
-            )
-            amount_ex_vat = totals["total_ex_vat"] or 0
-            vat_amount = totals["total_vat"] or 0
-            amount_inc_vat = amount_ex_vat + vat_amount
-            PurchaseInvoice.objects.filter(pk=invoice.pk).update(
-                amount_ex_vat=amount_ex_vat,
-                vat_amount=vat_amount,
-                amount_inc_vat=amount_inc_vat,
-            )
-            invoice.amount_ex_vat = amount_ex_vat
-            invoice.vat_amount = vat_amount
-            invoice.amount_inc_vat = amount_inc_vat
+            self._recalculate_totals(invoice, fallback_ex_vat=fallback_ex_vat)
         return invoice
 
     def update(self, instance, validated_data):
         from django.db import transaction
-        from django.db.models import Sum
 
         lines_data = validated_data.pop("lines", None)
+        fallback_ex_vat = validated_data.get("amount_ex_vat", instance.amount_ex_vat)
         instance = self.assign_org_branch_on_update(instance, validated_data)
         user = self.context["request"].user
         instance.updated_by = user
@@ -1783,20 +1822,93 @@ class PurchaseInvoiceSerializer(OrgBranchAssignMixin, serializers.ModelSerialize
                         updated_by=user,
                         **line,
                     )
-            # Aggregate totals from lines
-            totals = instance.lines.aggregate(
-                total_ex_vat=Sum("amount"),
-                total_vat=Sum("vat_amount"),
-            )
-            amount_ex_vat = totals["total_ex_vat"] or 0
-            vat_amount = totals["total_vat"] or 0
-            amount_inc_vat = amount_ex_vat + vat_amount
-            PurchaseInvoice.objects.filter(pk=instance.pk).update(
-                amount_ex_vat=amount_ex_vat,
-                vat_amount=vat_amount,
-                amount_inc_vat=amount_inc_vat,
-            )
-            instance.amount_ex_vat = amount_ex_vat
-            instance.vat_amount = vat_amount
-            instance.amount_inc_vat = amount_inc_vat
+            self._recalculate_totals(instance, fallback_ex_vat=fallback_ex_vat)
         return instance
+
+
+# ----------------------- Supplier Payment Serializer -----------------------
+class SupplierPaymentSerializer(OrgBranchAssignMixin, serializers.ModelSerializer):
+    supplier_name = serializers.SerializerMethodField()
+    supplier_code = serializers.SerializerMethodField()
+    invoice_no = serializers.SerializerMethodField()
+    organization_name = serializers.SerializerMethodField()
+    branch_names = serializers.SerializerMethodField()
+    created_by_name = serializers.SerializerMethodField()
+    updated_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SupplierPayment
+        fields = [
+            "id",
+            "payment_no",
+            "supplier",
+            "supplier_name",
+            "supplier_code",
+            "purchase_invoice",
+            "invoice_no",
+            "payment_date",
+            "amount",
+            "paymode",
+            "reference_no",
+            "narration",
+            "is_active",
+            "organization",
+            "organization_name",
+            "branches",
+            "branch_names",
+            "created_by",
+            "created_by_name",
+            "updated_by",
+            "updated_by_name",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "payment_no",
+            "created_at",
+            "updated_at",
+            "created_by",
+            "updated_by",
+        ]
+
+    @extend_schema_field(serializers.CharField())
+    def get_supplier_name(self, obj):
+        return obj.supplier.name if obj.supplier else None
+
+    @extend_schema_field(serializers.CharField())
+    def get_supplier_code(self, obj):
+        return f"SUP{obj.supplier.id:04d}" if obj.supplier else None
+
+    @extend_schema_field(serializers.CharField())
+    def get_invoice_no(self, obj):
+        return obj.purchase_invoice.invoice_no if obj.purchase_invoice else None
+
+    @extend_schema_field(serializers.CharField())
+    def get_organization_name(self, obj):
+        return obj.organization.name if obj.organization else None
+
+    @extend_schema_field(serializers.ListSerializer(child=serializers.CharField()))
+    def get_branch_names(self, obj):
+        return [b.name for b in obj.branches.all()]
+
+    @extend_schema_field(serializers.CharField())
+    def get_created_by_name(self, obj):
+        return obj.created_by.username if obj.created_by else None
+
+    @extend_schema_field(serializers.CharField())
+    def get_updated_by_name(self, obj):
+        return obj.updated_by.username if obj.updated_by else None
+
+    def create(self, validated_data):
+        validated_data = self.assign_org_branch_on_create(validated_data)
+        user = self.context["request"].user
+        validated_data["created_by"] = user
+        validated_data["updated_by"] = user
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        instance = self.assign_org_branch_on_update(instance, validated_data)
+        user = self.context["request"].user
+        instance.updated_by = user
+        return super().update(instance, validated_data)
