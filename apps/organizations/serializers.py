@@ -33,6 +33,7 @@ class BranchSerializer(serializers.ModelSerializer):
             "logo",
             "place",
             "cr_number",
+            "mark_as_ready",
             "currency_code",
             "service_vat_percent",
             "vat_registration_number",
@@ -122,6 +123,7 @@ class OrganizationSerializer(serializers.ModelSerializer):
             "logo",
             "place",
             "cr_number",
+            "mark_as_ready",
             "address",
             "contact_name",
             "contact_mobile_number",
@@ -362,6 +364,10 @@ class OrganizationCreateSerializer(serializers.Serializer):
         required=False,
         allow_blank=True,
         allow_null=True,
+    )
+    mark_as_ready = serializers.BooleanField(
+        required=False,
+        default=True,
     )
     address = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     contact_name = serializers.CharField(

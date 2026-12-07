@@ -199,7 +199,8 @@ class GroupSerializer(serializers.ModelSerializer, GroupOrgBranchAssignMixin):
         model = Group
         fields = ["id", "name", "detail", "permissions", "is_read_only"]
 
-    def get_is_read_only(self, obj):
+    @extend_schema_field(serializers.BooleanField())
+    def get_is_read_only(self, obj) -> bool:
         request = self.context.get("request")
 
         if not request or not request.user.is_authenticated:
