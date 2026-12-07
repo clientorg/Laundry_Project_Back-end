@@ -17,6 +17,7 @@ from .views import (
     ACCT_MAST_MAPViewSet,
     ACC_TRAN_DETAViewSet,
     PurchaseInvoiceViewSet,
+    SupplierPaymentViewSet,
 )
 
 
@@ -36,6 +37,7 @@ router.register("acct-mast", ACCTMASTViewSet, basename="acct-mast")
 router.register("acct-mast-map", ACCT_MAST_MAPViewSet, basename="acct-mast-map")
 router.register("acc-tran-deta", ACC_TRAN_DETAViewSet, basename="acc-tran-deta")
 router.register("purchase-invoice", PurchaseInvoiceViewSet, basename="purchase-invoice")
+router.register("supplier-payment", SupplierPaymentViewSet, basename="supplier-payment")
 
 
 urlpatterns = [

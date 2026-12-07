@@ -62,9 +62,10 @@ class ExpenseViewSet(PermissionRequiredMixin, OrgBranchQuerysetMixin, viewsets.M
 
     def get_queryset(self):
         qs = super().get_queryset()
-        from_date = self.request.query_params.get("from_date")
-        to_date = self.request.query_params.get("to_date")
+        from_date = self.request.query_params.get("from_date") or self.request.query_params.get("date_from")
+        to_date = self.request.query_params.get("to_date") or self.request.query_params.get("date_to")
         category_id = self.request.query_params.get("category")
+        gl_account_id = self.request.query_params.get("gl_account")
         payment_mode = self.request.query_params.get("payment_mode")
         if from_date:
             qs = qs.filter(expense_date__gte=from_date)
@@ -72,6 +73,8 @@ class ExpenseViewSet(PermissionRequiredMixin, OrgBranchQuerysetMixin, viewsets.M
             qs = qs.filter(expense_date__lte=to_date)
         if category_id:
             qs = qs.filter(category_id=category_id)
+        if gl_account_id:
+            qs = qs.filter(gl_account_id=gl_account_id)
         if payment_mode:
             qs = qs.filter(payment_mode__iexact=payment_mode)
         return qs

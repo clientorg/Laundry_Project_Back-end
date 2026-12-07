@@ -61,15 +61,16 @@ class ExpenseSerializer(OrgBranchAssignMixin, serializers.ModelSerializer):
     vr_type_name = serializers.SerializerMethodField()
     vat_name = serializers.SerializerMethodField()
     gl_account_name = serializers.SerializerMethodField()
+    gl_account_acno = serializers.SerializerMethodField()
 
     class Meta:
         model = Expense
         fields = [
             "id", "expense_no", "category", "category_name",
-            "gl_account", "gl_account_name",
+            "gl_account", "gl_account_name", "gl_account_acno",
             "vr_type", "vr_type_name", "vat", "vat_name",
             "amount", "amount_ex_vat", "vat_amount", "total_incl_vat",
-            "paid_to", "narration",
+            "paid_to", "vatin", "narration",
             "expense_date", "description",
             "payment_mode", "reference_no", "is_active",
             "organization", "organization_name",
@@ -114,6 +115,10 @@ class ExpenseSerializer(OrgBranchAssignMixin, serializers.ModelSerializer):
     @extend_schema_field(serializers.CharField())
     def get_gl_account_name(self, obj):
         return obj.gl_account.accname if obj.gl_account else None
+
+    @extend_schema_field(serializers.IntegerField())
+    def get_gl_account_acno(self, obj):
+        return obj.gl_account.acno if obj.gl_account else None
 
     def validate(self, data):
         gl_account = data.get("gl_account", getattr(self.instance, "gl_account", None))

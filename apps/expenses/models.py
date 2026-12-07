@@ -63,6 +63,7 @@ class Expense(models.Model):
     vat_amount = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     total_incl_vat = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     paid_to = models.CharField(max_length=191, blank=True, null=True)
+    vatin = models.CharField(max_length=50, blank=True, null=True)
     narration = models.CharField(max_length=200, blank=True, null=True)
     expense_date = models.DateField()
     description = models.TextField(blank=True, null=True)
@@ -98,9 +99,13 @@ class Expense(models.Model):
             last = Expense.objects.order_by("-id").first()
             next_id = (last.id + 1) if last else 1
             self.expense_no = f"EXP{next_id:05d}"
+        if (not self.amount_ex_vat or self.amount_ex_vat == 0) and self.amount:
+            self.amount_ex_vat = self.amount
         vat_rate = (self.vat.vatper / 100) if self.vat else 0
         self.vat_amount = (self.amount_ex_vat or 0) * vat_rate
         self.total_incl_vat = (self.amount_ex_vat or 0) + self.vat_amount
+        # Keep legacy `amount` synced with total_incl_vat so KPIs & reports never read 0.
+        self.amount = self.total_incl_vat
         super().save(*args, **kwargs)
 
     def __str__(self):

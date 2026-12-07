@@ -530,8 +530,8 @@ class ACC_TRAN_DETAViewSet(PermissionRequiredMixin, OrgBranchQuerysetMixin, view
         serializer.save(updated_by=self.request.user)
 
 # ----------------------- Purchase Invoice ViewSet -----------------------
-from .models import PurchaseInvoice
-from .serializers import PurchaseInvoiceSerializer
+from .models import PurchaseInvoice, SupplierPayment
+from .serializers import PurchaseInvoiceSerializer, SupplierPaymentSerializer
 
 @extend_schema_view(
     list=extend_schema(summary="List Purchase Invoices", tags=["Purchase: Invoice"]),
@@ -557,18 +557,21 @@ class PurchaseInvoiceViewSet(PermissionRequiredMixin, OrgBranchQuerysetMixin, vi
 
     def get_queryset(self):
         qs = super().get_queryset()
-        from_date = self.request.query_params.get("from_date")
-        to_date = self.request.query_params.get("to_date")
+        from_date = self.request.query_params.get("from_date") or self.request.query_params.get("date_from")
+        to_date = self.request.query_params.get("to_date") or self.request.query_params.get("date_to")
         supplier_id = self.request.query_params.get("supplier")
-        status = self.request.query_params.get("status")
+        entry_type = self.request.query_params.get("entry_type")
+        status_val = self.request.query_params.get("status")
         if from_date:
             qs = qs.filter(invoice_date__gte=from_date)
         if to_date:
             qs = qs.filter(invoice_date__lte=to_date)
         if supplier_id:
             qs = qs.filter(supplier_id=supplier_id)
-        if status:
-            qs = qs.filter(status=status)
+        if entry_type:
+            qs = qs.filter(entry_type=entry_type)
+        if status_val:
+            qs = qs.filter(status__iexact=status_val)
         return qs
 
     def perform_create(self, serializer):
@@ -576,3 +579,49 @@ class PurchaseInvoiceViewSet(PermissionRequiredMixin, OrgBranchQuerysetMixin, vi
 
     def perform_update(self, serializer):
         serializer.save()
+
+
+# ----------------------- Supplier Payment ViewSet -----------------------
+@extend_schema_view(
+    list=extend_schema(summary="List Supplier Payments", tags=["Purchase: Supplier Payment"]),
+    create=extend_schema(summary="Create Supplier Payment", tags=["Purchase: Supplier Payment"]),
+    retrieve=extend_schema(summary="Get Supplier Payment", tags=["Purchase: Supplier Payment"]),
+    update=extend_schema(summary="Update Supplier Payment", tags=["Purchase: Supplier Payment"]),
+    partial_update=extend_schema(summary="Patch Supplier Payment", tags=["Purchase: Supplier Payment"]),
+    destroy=extend_schema(summary="Delete Supplier Payment", tags=["Purchase: Supplier Payment"]),
+)
+class SupplierPaymentViewSet(PermissionRequiredMixin, OrgBranchQuerysetMixin, viewsets.ModelViewSet):
+    queryset = SupplierPayment.objects.select_related("supplier", "purchase_invoice").all().order_by("-payment_date", "-created_at")
+    serializer_class = SupplierPaymentSerializer
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    permission_map = {
+        "GET": "purchase.view_purchaseinvoice",
+        "POST": "purchase.add_purchaseinvoice",
+        "PUT": "purchase.change_purchaseinvoice",
+        "PATCH": "purchase.change_purchaseinvoice",
+        "DELETE": "purchase.delete_purchaseinvoice",
+    }
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        from_date = self.request.query_params.get("from_date") or self.request.query_params.get("date_from")
+        to_date = self.request.query_params.get("to_date") or self.request.query_params.get("date_to")
+        supplier_id = self.request.query_params.get("supplier")
+        paymode = self.request.query_params.get("paymode")
+        if from_date:
+            qs = qs.filter(payment_date__gte=from_date)
+        if to_date:
+            qs = qs.filter(payment_date__lte=to_date)
+        if supplier_id:
+            qs = qs.filter(supplier_id=supplier_id)
+        if paymode:
+            qs = qs.filter(paymode__iexact=paymode)
+        return qs
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def perform_update(self, serializer):
+        serializer.save(updated_by=self.request.user)
