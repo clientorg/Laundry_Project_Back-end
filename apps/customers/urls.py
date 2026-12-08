@@ -11,7 +11,10 @@ from .views import (
     CustomerRetrieveUpdateDestroyView,
     CategoryCustomerListView,
     CustomerImportView,
-    CustomerImportTemplateView
+    CustomerImportTemplateView,
+    CustomerReceivePaymentView,
+    CustomerPaymentListView,
+    CustomerPaymentRetrieveView,
 )
 
 urlpatterns = [
@@ -36,6 +39,21 @@ urlpatterns = [
         "<int:pk>/",
         CustomerRetrieveUpdateDestroyView.as_view(),
         name="customer-detail",
+    ),
+    path(
+        "<int:customer_id>/receive-payment/",
+        CustomerReceivePaymentView.as_view(),
+        name="customer-receive-payment",
+    ),
+    path(
+        "<int:customer_id>/payments/",
+        CustomerPaymentListView.as_view(),
+        name="customer-payment-list",
+    ),
+    path(
+        "<int:customer_id>/payments/<int:payment_id>/",
+        CustomerPaymentRetrieveView.as_view(),
+        name="customer-payment-detail",
     ),
     path(
     "search/",

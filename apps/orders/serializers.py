@@ -75,6 +75,7 @@ class OrderPaymentSerializer(serializers.ModelSerializer):
             "updated_by",
             "created_at",
             "updated_at",
+            "customer_payment",
         )
 
     @extend_schema_field(serializers.CharField())
@@ -88,6 +89,18 @@ class OrderPaymentSerializer(serializers.ModelSerializer):
     @extend_schema_field(serializers.CharField())
     def get_updated_by_name(self, obj):
         return obj.updated_by.username if obj.updated_by else None
+
+    def validate(self, attrs):
+        if (
+            self.instance
+            and "order" in attrs
+            and attrs["order"].pk != self.instance.order_id
+        ):
+            raise serializers.ValidationError({
+                "order": "An existing payment cannot be moved to another order."
+            })
+
+        return attrs
 
     def create(self, validated_data):
         request = self.context["request"]
@@ -126,6 +139,7 @@ class OrderPaymentInlineSerializer(serializers.ModelSerializer):
             "updated_by",
             "created_at",
             "updated_at",
+            "customer_payment",
         )
 
     @extend_schema_field(serializers.CharField())

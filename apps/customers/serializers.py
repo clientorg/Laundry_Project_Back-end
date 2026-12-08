@@ -10,7 +10,7 @@ from drf_spectacular.utils import extend_schema_field
 from apps.organizations.mixins import OrgBranchAssignMixin
 
 # laundry model imports
-from .models import Customer, CustomerCategory
+from .models import Customer, CustomerCategory, CustomerPayment
 from apps.organizations.models import Organization
 
 
@@ -315,3 +315,124 @@ class CustomerImportSerializer(serializers.Serializer):
         required=False, default=False,
         help_text="Validate only; nothing is saved.",
     )
+
+class CustomerPaymentRequestSerializer(serializers.Serializer):
+    received_amount = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        min_value=Decimal("0.001"),
+    )
+
+    payment_mode = serializers.ChoiceField(
+        choices=[
+            ("cash", "Cash"),
+            ("card", "Card"),
+        ]
+    )
+
+
+class CustomerPaymentReceiptResponseSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    customer = serializers.IntegerField()
+    received_amount = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+    )
+    payment_mode = serializers.CharField()
+    opening_due_amount = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+    )
+    created_at = serializers.DateTimeField()
+
+
+class CustomerPaymentAllocationResponseSerializer(serializers.Serializer):
+    order_id = serializers.CharField()
+    allocated_amount = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+    )
+    remaining_due = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+    )
+
+
+class CustomerPaymentResponseSerializer(serializers.Serializer):
+    message = serializers.CharField()
+
+    receipt = CustomerPaymentReceiptResponseSerializer()
+
+    opening_due_remaining = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+    )
+
+    order_allocations = CustomerPaymentAllocationResponseSerializer(
+        many=True
+    )
+
+    remaining_outstanding = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+    )
+
+class CustomerPaymentAllocationSerializer(serializers.Serializer):
+    id = serializers.IntegerField(read_only=True)
+
+    order_id = serializers.CharField(
+        source="order.order_id",
+        read_only=True,
+    )
+
+    allocated_amount = serializers.DecimalField(
+        source="received_amount",
+        max_digits=12,
+        decimal_places=3,
+        read_only=True,
+    )
+
+    payment_mode = serializers.CharField(
+        source="repayment_type",
+        read_only=True,
+    )
+
+    created_at = serializers.DateTimeField(read_only=True)
+
+
+class CustomerPaymentListSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(
+        source="created_by.username",
+        read_only=True,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = CustomerPayment
+
+        fields = (
+            "id",
+            "customer",
+            "received_amount",
+            "payment_mode",
+            "opening_due_amount",
+            "created_at",
+            "created_by",
+            "created_by_name",
+        )
+
+        read_only_fields = fields
+
+
+class CustomerPaymentDetailSerializer(CustomerPaymentListSerializer):
+    order_allocations = CustomerPaymentAllocationSerializer(
+        many=True,
+        read_only=True,
+    )
+
+    class Meta(CustomerPaymentListSerializer.Meta):
+        fields = CustomerPaymentListSerializer.Meta.fields + (
+            "order_allocations",
+        )
+
+        read_only_fields = fields

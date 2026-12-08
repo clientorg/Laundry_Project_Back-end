@@ -5,8 +5,8 @@ from django.db.models.functions import Coalesce
 from django.db.models import Sum, Q, F, DecimalField, ExpressionWrapper
 
 # laundry model imports
-from apps.customers.models import Customer
 from apps.organizations.models import Organization
+from apps.customers.models import Customer, CustomerPayment
 
 # Create your models here.
 User = get_user_model()
@@ -351,6 +351,15 @@ class OrderPayment(models.Model):
         related_name="payments",
         on_delete=models.CASCADE,
         help_text="The order this payment belongs to.",
+    )
+
+    customer_payment = models.ForeignKey(
+        "customers.CustomerPayment",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="order_allocations",
+        help_text="Customer-level receipt associated with this allocation.",
     )
 
     created_by = models.ForeignKey(

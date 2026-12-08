@@ -1,11 +1,12 @@
 # core imports
+from django.db import transaction
 from django.db.models import Sum, F, Q
 from django.db.models.functions import Coalesce
 
 # package imports
-from rest_framework.exceptions import NotFound
 from drf_spectacular.utils import extend_schema
 from rest_framework import generics, permissions
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
 # laundry mixin imports
@@ -227,6 +228,28 @@ class OrderItemRetrieveUpdateDestroyView(
         serializer.save(updated_by=self.request.user)
 
 
+def _lock_order_payment_scope(order_id):
+    """
+    Always acquire locks in this order:
+    Customer -> Order.
+    """
+
+    order_info = Order.objects.only("customer_id").get(pk=order_id)
+
+    if order_info.customer_id:
+        Customer.objects.select_for_update().get(
+            pk=order_info.customer_id
+        )
+
+    locked_order = Order.objects.select_for_update().get(pk=order_id)
+
+    if locked_order.customer_id != order_info.customer_id:
+        raise ValidationError(
+            "The order's customer changed. Please retry the payment."
+        )
+
+    return locked_order
+
 @extend_schema(tags=["Order Payments"])
 class OrderPaymentListCreateView(PermissionRequiredMixin, generics.ListCreateAPIView):
     queryset = OrderPayment.objects.all().order_by("-created_at")
@@ -238,6 +261,14 @@ class OrderPaymentListCreateView(PermissionRequiredMixin, generics.ListCreateAPI
         "GET": "orders.view_orderpayment",
         "POST": "orders.add_orderpayment",
     }
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        order = serializer.validated_data["order"]
+
+        locked_order = _lock_order_payment_scope(order.pk)
+
+        serializer.save(order=locked_order)
 
 
 @extend_schema(tags=["Order Payments"])
@@ -255,6 +286,46 @@ class OrderPaymentRetrieveUpdateDestroyView(
         "PATCH": "orders.change_orderpayment",
         "DELETE": "orders.delete_orderpayment",
     }
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        instance = serializer.instance
+
+        _lock_order_payment_scope(instance.order_id)
+
+        locked_payment = OrderPayment.objects.select_for_update().get(
+            pk=instance.pk
+        )
+
+        if locked_payment.customer_payment_id:
+            raise ValidationError({
+                "detail": (
+                    "This payment belongs to a customer receipt "
+                    "and cannot be edited directly."
+                )
+            })
+
+        serializer.instance = locked_payment
+        serializer.save()
+
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        _lock_order_payment_scope(instance.order_id)
+
+        locked_payment = OrderPayment.objects.select_for_update().get(
+            pk=instance.pk
+        )
+
+        if locked_payment.customer_payment_id:
+            raise ValidationError({
+                "detail": (
+                    "This payment belongs to a customer receipt "
+                    "and cannot be deleted directly."
+                )
+            })
+
+        locked_payment.delete()
 
 
 @extend_schema(tags=["Order Payments"])
