@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
+from django.db.models import OuterRef, Subquery
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import Sum, Count, Q, F
 from django.db.models.functions import TruncDate, Coalesce
@@ -17,7 +18,7 @@ from drf_spectacular.types import OpenApiTypes
 from apps.accounts.permissions import HasAccessPermission, PermissionRequiredMixin
 from apps.organizations.mixins import OrgBranchQuerysetMixin
 from apps.orders.models import Order, OrderPayment
-from apps.customers.models import Customer
+from apps.customers.models import Customer, CustomerPayment
 from apps.expenses.models import Expense
 from apps.purchase.models import PurchaseInvoice
 
@@ -97,12 +98,23 @@ def _search_customers_by_priority(queryset, search):
         )
     ).order_by("search_priority", "-created_at")
 
+def _customer_opening_due_paid_subquery():
+    return (
+        CustomerPayment.objects
+        .filter(customer_id=OuterRef("pk"))
+        .order_by()
+        .values("customer_id")
+        .annotate(
+            total=Sum("opening_due_amount")
+        )
+        .values("total")[:1]
+    )
 
 def _get_customer_credit_details(customer):
     zero = Decimal("0.000")
 
     opening_due = customer.opening_due or zero
-    opening_due_received = customer.opening_due_received or zero
+    opening_due_paid = customer.opening_due_paid or zero
     total_credit = customer.total_credit or zero
     credit_repaid = customer.total_repaid or zero
     credit_limit = customer.credit_limit or zero
@@ -110,7 +122,7 @@ def _get_customer_credit_details(customer):
     credit_used = max(
         zero,
         opening_due
-        - opening_due_received
+        - opening_due_paid
         + total_credit
         - credit_repaid,
     )
@@ -119,7 +131,7 @@ def _get_customer_credit_details(customer):
 
     return {
         "opening_due": float(opening_due),
-        "opening_due_received": float(opening_due_received),
+        "opening_due_paid": float(opening_due_paid),
         "credit_limit": float(credit_limit),
         "total_credit": float(total_credit),
         "credit_repaid": float(credit_repaid),
@@ -204,17 +216,73 @@ class DashboardKPIView(APIView):
 
         # All-time unpaid credit scoped to the user's org/branch
         all_payments = OrderPayment.objects.filter(order__in=orders_qs)
+
         credit_total = float(
             all_payments.filter(payment_type="credit").aggregate(
                 t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField())
             )["t"]
         )
+
         repaid_total = float(
             all_payments.filter(payment_type="repayment").aggregate(
                 t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField())
             )["t"]
         )
-        unpaid_credit = max(0.0, credit_total - repaid_total)
+
+        # Outstanding opening dues, scoped to user's organization/branches
+        customers_with_opening_due = (
+            _filter_by_org_branch(Customer.objects.all(), user)
+            .annotate(
+                opening_due_paid=Coalesce(
+                    Subquery(
+                        _customer_opening_due_paid_subquery(),
+                        output_field=DecimalField(
+                            max_digits=12,
+                            decimal_places=3,
+                        ),
+                    ),
+                    Decimal("0.000"),
+                    output_field=DecimalField(
+                        max_digits=12,
+                        decimal_places=3,
+                    ),
+                ),
+                opening_due_amount=Coalesce(
+                    "opening_due",
+                    Decimal("0.000"),
+                    output_field=DecimalField(
+                        max_digits=12,
+                        decimal_places=3,
+                    ),
+                ),
+            )
+            .annotate(
+                opening_due_outstanding=ExpressionWrapper(
+                    F("opening_due_amount") - F("opening_due_paid"),
+                    output_field=DecimalField(
+                        max_digits=12,
+                        decimal_places=3,
+                    ),
+                )
+            )
+            .filter(opening_due_outstanding__gt=0)
+        )
+
+        opening_due_total = customers_with_opening_due.aggregate(
+            total=Coalesce(
+                Sum("opening_due_outstanding"),
+                Decimal("0.000"),
+                output_field=DecimalField(
+                    max_digits=12,
+                    decimal_places=3,
+                ),
+            )
+        )["total"]
+
+        unpaid_credit = max(
+            0.0,
+            float(opening_due_total) + credit_total - repaid_total,
+        )
 
         # ── Revenue chart — dynamic period / grouping ──────────────────
         chart_period_param = request.query_params.get("chart_period")
@@ -531,6 +599,14 @@ class CustomerListReportView(APIView):
             order_filter &= Q(orders__inward_date__lte=to_date)
 
         customers_qs = customers_qs.annotate(
+            opening_due_paid=Coalesce(
+                Subquery(
+                    _customer_opening_due_paid_subquery(),
+                    output_field=DecimalField(max_digits=12, decimal_places=3),
+                ),
+                Decimal("0.000"),
+                output_field=DecimalField(max_digits=12, decimal_places=3),
+            ),
             total_orders=Count("orders", filter=order_filter),
             total_amount=Coalesce(
                 Sum("orders__total", filter=order_filter),
@@ -623,8 +699,11 @@ class UnpaidCustomersReportView(APIView):
                 Decimal("0.000"),
                 output_field=DecimalField(max_digits=12, decimal_places=3),
             ),
-            opening_due_received_amount=Coalesce(
-                "opening_due_received",
+            opening_due_paid=Coalesce(
+                Subquery(
+                    _customer_opening_due_paid_subquery(),
+                    output_field=DecimalField(max_digits=12, decimal_places=3),
+                ),
                 Decimal("0.000"),
                 output_field=DecimalField(max_digits=12, decimal_places=3),
             ),
@@ -647,7 +726,7 @@ class UnpaidCustomersReportView(APIView):
         ).annotate(
             unpaid_balance=ExpressionWrapper(
                 F("opening_due_amount")
-                - F("opening_due_received_amount")
+                - F("opening_due_paid")
                 + F("total_credit")
                 - F("total_repaid"),
                 output_field=DecimalField(max_digits=12, decimal_places=3),

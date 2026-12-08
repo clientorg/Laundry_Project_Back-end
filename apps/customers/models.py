@@ -92,13 +92,6 @@ class Customer(models.Model):
         blank=True,
         help_text="Opening outstanding amount for this customer.",
     )
-    opening_due_received = models.DecimalField(
-        max_digits=12,
-        decimal_places=3,
-        default=0.000,
-        blank=True,
-        help_text="Amount already received against the opening due.",
-    )
     credit_limit = models.DecimalField(
         max_digits=12,
         decimal_places=3,
@@ -164,6 +157,8 @@ class Customer(models.Model):
 
     def credit_used(self):
         OrderPayment = apps.get_model("orders", "OrderPayment")
+        CustomerPayment = apps.get_model("customers", "CustomerPayment")
+
         credit = (
             OrderPayment.objects.filter(
                 order__customer=self, payment_type="credit"
@@ -176,9 +171,19 @@ class Customer(models.Model):
             ).aggregate(total=Sum("received_amount"))["total"]
             or 0
         )
+        opening_due_paid = (
+            CustomerPayment.objects.filter(
+                customer=self
+            ).aggregate(
+                total=Sum("opening_due_amount")
+            )["total"] or 0
+        )
+
         opening_due = self.opening_due or 0
-        opening_due_received = self.opening_due_received or 0
-        return max(0, opening_due - opening_due_received + credit - repayment)
+        return max(
+            0,
+            opening_due - opening_due_paid + credit - repayment
+        )
 
     def credit_remaining(self):
         credit_limit = self.credit_limit or 0
@@ -213,3 +218,49 @@ class Customer(models.Model):
 
     def __str__(self):
         return f"Customer #{self.id} by {self.created_by}"
+
+class CustomerPayment(models.Model):
+    PAYMENT_MODES = [
+        ("cash", "Cash"),
+        ("card", "Card"),
+    ]
+
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.PROTECT,
+        related_name="customer_payments",
+    )
+
+    received_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        help_text="Total amount received from the customer.",
+    )
+
+    payment_mode = models.CharField(
+        max_length=10,
+        choices=PAYMENT_MODES,
+    )
+
+    opening_due_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=0.000,
+        help_text="Amount allocated towards the customer's opening due.",
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="customer_payments_created",
+    )
+
+    def __str__(self):
+        return (
+            f"Payment of {self.received_amount} "
+            f"for Customer #{self.customer_id}"
+        )
