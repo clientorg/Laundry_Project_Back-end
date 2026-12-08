@@ -759,3 +759,769 @@ class UnpaidCustomersReportView(APIView):
             "total_unpaid": round(total_unpaid, 3),
             "results": data,
         })
+
+
+# ----------------------------- Purchase Report --------------------------------
+
+@extend_schema(
+    tags=["Reports: Purchase"],
+    summary="Purchase / Return / Material Consumption / Damage Report",
+    description=(
+        "Returns Purchase, Purchase Return, Material Consumption, or Damage report.\n\n"
+        "- `report_type`: `purchase` (default), `purchase_return`, `material_consumption`, `damage`\n"
+        "- `supplier`: optional supplier ID (applied for `purchase` and `purchase_return`)\n"
+        "- `view_mode`: `summary` (default) or `detail` (includes line items)"
+    ),
+    parameters=[
+        OpenApiParameter("from_date", OpenApiTypes.DATE, description="Start date (YYYY-MM-DD)"),
+        OpenApiParameter("to_date", OpenApiTypes.DATE, description="End date (YYYY-MM-DD)"),
+        OpenApiParameter("report_type", OpenApiTypes.STR, description="purchase | purchase_return | material_consumption | damage"),
+        OpenApiParameter("supplier", OpenApiTypes.INT, description="Supplier ID filter"),
+        OpenApiParameter("view_mode", OpenApiTypes.STR, description="summary (default) | detail"),
+    ],
+)
+class PurchaseReportView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    permission_map = {"GET": "purchase.view_purchaseinvoice"}
+
+    REPORT_TITLES = {
+        "purchase": "PURCHASE REPORT",
+        "purchase_return": "PURCHASE RETURN REPORT",
+        "material_consumption": "MATERIAL CONSUMPTION REPORT",
+        "damage": "DAMAGE REPORT",
+    }
+
+    def get(self, request):
+        user = request.user
+        today = date.today()
+        from_date = _parse_date(request.query_params.get("from_date"), today.replace(day=1))
+        to_date = _parse_date(request.query_params.get("to_date"), today)
+        report_type = (request.query_params.get("report_type") or "purchase").strip().lower()
+        if report_type not in self.REPORT_TITLES:
+            report_type = "purchase"
+        view_mode = (request.query_params.get("view_mode") or "summary").strip().lower()
+        if view_mode not in ("summary", "detail"):
+            view_mode = "summary"
+        supplier_id = request.query_params.get("supplier")
+        branch_obj = _resolve_branch_filter(request, user)
+
+        qs = _filter_by_org_branch(
+            PurchaseInvoice.objects.filter(
+                is_active=True,
+                entry_type=report_type,
+                invoice_date__gte=from_date,
+                invoice_date__lte=to_date,
+            ).exclude(status__iexact="cancelled"),
+            user,
+            branch_obj=branch_obj,
+        ).select_related("supplier", "vr_type", "created_by").prefetch_related("lines__item", "lines__unit").order_by("invoice_date", "id")
+
+        supplier_filter_label = "ALL"
+        if supplier_id and report_type in ("purchase", "purchase_return"):
+            qs = qs.filter(supplier_id=supplier_id)
+            sup = _filter_by_org_branch(SupplierMaster.objects.filter(id=supplier_id), user).first()
+            if sup:
+                supplier_filter_label = f"SUP{sup.id:04d} - {sup.name}"
+
+        rows = []
+        tot_ex_vat = Decimal("0.000")
+        tot_vat = Decimal("0.000")
+        tot_inc_vat = Decimal("0.000")
+
+        for idx, inv in enumerate(qs, start=1):
+            ex_vat = inv.amount_ex_vat or Decimal("0.000")
+            vat_amt = inv.vat_amount or Decimal("0.000")
+            inc_vat = inv.amount_inc_vat or Decimal("0.000")
+            tot_ex_vat += ex_vat
+            tot_vat += vat_amt
+            tot_inc_vat += inc_vat
+
+            vr_dt = (
+                timezone.localtime(inv.created_at).strftime("%d/%m/%Y %I:%M %p")
+                if inv.created_at
+                else inv.invoice_date.strftime("%d/%m/%Y")
+            )
+            row = {
+                "sr_no": idx,
+                "id": inv.id,
+                "vrno": inv.invoice_no,
+                "vr_date": str(inv.invoice_date),
+                "vr_datetime": vr_dt,
+                "sup_no": f"SUP{inv.supplier.id:04d}" if inv.supplier else "",
+                "sup_name": inv.supplier.name if inv.supplier else "",
+                "inv_no": inv.reference_no or "",
+                "remark": inv.narration or "",
+                "paymode": inv.paymode or "",
+                "amt_ex_vat": float(ex_vat),
+                "vat_amt": float(vat_amt),
+                "amt_inc_vat": float(inc_vat),
+                "amount": float(ex_vat if report_type in ("material_consumption", "damage") else inc_vat),
+            }
+            if view_mode == "detail":
+                row["lines"] = [
+                    {
+                        "sr_no": l_idx,
+                        "item_code": f"ITM{line.item.id:04d}" if line.item else "",
+                        "item_name": line.item.itname if line.item else "",
+                        "unit_name": line.unit.unitname if line.unit else "",
+                        "qty": float(line.qty or 0),
+                        "rate": float(line.rate or 0),
+                        "amount": float(line.amount or 0),
+                        "vat_per": float(line.vat_per or 0),
+                        "vat_amount": float(line.vat_amount or 0),
+                        "line_total": float((line.amount or 0) + (line.vat_amount or 0)),
+                    }
+                    for l_idx, line in enumerate(inv.lines.all(), start=1)
+                ]
+            rows.append(row)
+
+        # Populate available suppliers for the filter dropdown (handles org & branch users)
+        sup_base_qs = SupplierMaster.objects.filter(is_active=True)
+        if user.organization:
+            sup_qs = sup_base_qs.filter(
+                Q(organization=user.organization) | Q(branches__parent=user.organization)
+            ).distinct()
+        elif user.branches.exists():
+            first_branch = user.branches.first()
+            parent_org = first_branch.parent if first_branch else None
+            sup_filter = Q(branches__in=user.branches.all())
+            if parent_org:
+                sup_filter |= Q(organization=parent_org)
+            sup_qs = sup_base_qs.filter(sup_filter).distinct()
+        else:
+            sup_qs = sup_base_qs.none()
+
+        available_suppliers = [
+            {"id": s.id, "name": s.name, "sup_no": f"SUP{s.id:04d}"}
+            for s in sup_qs.order_by("name")
+        ]
+
+        return Response({
+            "company": _get_company_header(request, user, branch_obj=branch_obj),
+            "period": {"from": str(from_date), "to": str(to_date)},
+            "report_type": report_type,
+            "report_title": self.REPORT_TITLES[report_type],
+            "view_mode": view_mode,
+            "supplier_filter": supplier_filter_label if report_type in ("purchase", "purchase_return") else None,
+            "available_suppliers": available_suppliers,
+            "count": len(rows),
+            "rows": rows,
+            "totals": {
+                "amt_ex_vat": float(tot_ex_vat),
+                "vat_amt": float(tot_vat),
+                "amt_inc_vat": float(tot_inc_vat),
+                "amount": float(tot_ex_vat if report_type in ("material_consumption", "damage") else tot_inc_vat),
+            },
+        })
+
+
+# ----------------------------- Sales Report --------------------------------
+
+@extend_schema(
+    tags=["Reports: Sales"],
+    summary="Sales Report",
+    description=(
+        "Read-only Sales Report filtered by date range, payment mode (cash/visa/bank/credit/all), "
+        "optional customer (when paymode=credit), and optional only_unpaid toggle."
+    ),
+    parameters=[
+        OpenApiParameter("from_date", OpenApiTypes.DATE, description="Start date (YYYY-MM-DD)"),
+        OpenApiParameter("to_date", OpenApiTypes.DATE, description="End date (YYYY-MM-DD)"),
+        OpenApiParameter("paymode", OpenApiTypes.STR, description="all (default) | cash | visa | bank | credit"),
+        OpenApiParameter("customer", OpenApiTypes.INT, description="Customer ID (when paymode=credit)"),
+        OpenApiParameter("only_unpaid", OpenApiTypes.BOOL, description="Only unpaid credit bills (when paymode=credit)"),
+    ],
+)
+class SalesReportView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    permission_map = {"GET": "orders.view_order"}
+
+    PAYMODE_TO_TYPES = {
+        "cash": ["cash"],
+        "visa": ["card"],
+        "bank": ["upi", "wallet", "other"],
+        "credit": ["credit"],
+    }
+
+    @staticmethod
+    def _resolve_paymode_label(payments):
+        types = [p.payment_type for p in payments if p.payment_type != "repayment"]
+        if not types:
+            return "UNPAID"
+        labels = []
+        for t in types:
+            if t == "cash":
+                lbl = "CASH"
+            elif t == "card":
+                lbl = "VISA"
+            elif t in ("upi", "wallet", "other"):
+                lbl = "BANK"
+            elif t == "credit":
+                lbl = "CREDIT"
+            else:
+                lbl = t.upper()
+            if lbl not in labels:
+                labels.append(lbl)
+        return " / ".join(labels)
+
+    def get(self, request):
+        user = request.user
+        today = date.today()
+        from_date = _parse_date(request.query_params.get("from_date"), today.replace(day=1))
+        to_date = _parse_date(request.query_params.get("to_date"), today)
+        paymode = (request.query_params.get("paymode") or "all").strip().lower()
+        if paymode not in ("all", "cash", "visa", "bank", "credit"):
+            paymode = "all"
+        customer_id = request.query_params.get("customer")
+        only_unpaid = (request.query_params.get("only_unpaid") or "").strip().lower() in ("1", "true", "yes")
+        branch_obj = _resolve_branch_filter(request, user)
+
+        orders_qs = _filter_by_org_branch(
+            Order.objects.filter(inward_date__gte=from_date, inward_date__lte=to_date),
+            user,
+            branch_obj=branch_obj,
+        )
+
+        customer_filter_label = "ALL"
+        if paymode == "credit" and customer_id:
+            orders_qs = orders_qs.filter(customer_id=customer_id)
+            cust = _filter_by_org_branch(Customer.objects.filter(id=customer_id), user).first()
+            if cust:
+                customer_filter_label = cust.name
+
+        if paymode != "all":
+            target_types = self.PAYMODE_TO_TYPES[paymode]
+            orders_qs = orders_qs.filter(payments__payment_type__in=target_types).distinct()
+
+        if paymode == "credit" and only_unpaid:
+            unpaid_ids = orders_qs.with_unpaid_credit(tolerance=Decimal("0.00")).values_list("id", flat=True)
+            orders_qs = orders_qs.filter(id__in=unpaid_ids)
+
+        orders_qs = orders_qs.select_related("customer").prefetch_related("payments").order_by("inward_date", "id")
+
+        rows = []
+        tot_ex_vat = Decimal("0.000")
+        tot_vat = Decimal("0.000")
+        tot_inc_vat = Decimal("0.000")
+
+        for idx, order in enumerate(orders_qs, start=1):
+            inc_vat = order.total or Decimal("0.000")
+            vat_amt = order.vat_price or Decimal("0.000")
+            ex_vat = inc_vat - vat_amt
+
+            tot_ex_vat += ex_vat
+            tot_vat += vat_amt
+            tot_inc_vat += inc_vat
+
+            order_payments = list(order.payments.all())
+            credit_sum = sum((p.received_amount or Decimal("0")) for p in order_payments if p.payment_type == "credit")
+            repaid_sum = sum((p.received_amount or Decimal("0")) for p in order_payments if p.payment_type == "repayment")
+            unpaid_bal = max(Decimal("0.000"), credit_sum - repaid_sum)
+
+            notes = [p.note for p in order_payments if p.note]
+            vr_dt = (
+                timezone.localtime(order.created_at).strftime("%d/%m/%Y %I:%M %p")
+                if order.created_at
+                else (order.inward_date.strftime("%d/%m/%Y") if order.inward_date else "")
+            )
+            rows.append({
+                "sr_no": idx,
+                "id": order.id,
+                "vrno": order.order_id,
+                "vr_date": str(order.inward_date) if order.inward_date else "",
+                "vr_datetime": vr_dt,
+                "paymode": self._resolve_paymode_label(order_payments),
+                "customer_name": order.customer.name if order.customer else "Walk-in",
+                "amt_ex_vat": float(ex_vat),
+                "vat_amt": float(vat_amt),
+                "amt_inc_vat": float(inc_vat),
+                "ref": notes[0] if notes else "",
+                "unpaid_balance": float(unpaid_bal),
+            })
+
+        return Response({
+            "company": _get_company_header(request, user, branch_obj=branch_obj),
+            "period": {"from": str(from_date), "to": str(to_date)},
+            "paymode": paymode.upper(),
+            "customer_filter": customer_filter_label if paymode == "credit" else None,
+            "only_unpaid": only_unpaid if paymode == "credit" else False,
+            "count": len(rows),
+            "rows": rows,
+            "totals": {
+                "amt_ex_vat": float(tot_ex_vat),
+                "vat_amt": float(tot_vat),
+                "amt_inc_vat": float(tot_inc_vat),
+            },
+        })
+
+
+# ----------------------------- Expense Report --------------------------------
+
+@extend_schema(
+    tags=["Reports: Expenses"],
+    summary="Expense Report",
+    description="Expense report filtered by date range and optional GL Expense Account (`gl_account`).",
+    parameters=[
+        OpenApiParameter("from_date", OpenApiTypes.DATE, description="Start date (YYYY-MM-DD)"),
+        OpenApiParameter("to_date", OpenApiTypes.DATE, description="End date (YYYY-MM-DD)"),
+        OpenApiParameter("gl_account", OpenApiTypes.INT, description="GL Account (ACCT_MAST) ID"),
+    ],
+)
+class ExpenseReportView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    permission_map = {"GET": "expenses.view_expense"}
+
+    def get(self, request):
+        user = request.user
+        today = date.today()
+        from_date = _parse_date(request.query_params.get("from_date"), today.replace(day=1))
+        to_date = _parse_date(request.query_params.get("to_date"), today)
+        gl_account_id = request.query_params.get("gl_account")
+        branch_obj = _resolve_branch_filter(request, user)
+
+        qs = _filter_by_org_branch(
+            Expense.objects.filter(
+                is_active=True,
+                expense_date__gte=from_date,
+                expense_date__lte=to_date,
+            ),
+            user,
+            branch_obj=branch_obj,
+        ).select_related("gl_account", "category", "vr_type", "vat").order_by("expense_date", "id")
+
+        gl_account_label = "ALL"
+        if gl_account_id:
+            qs = qs.filter(gl_account_id=gl_account_id)
+            acc = _filter_by_org_branch(ACCT_MAST.objects.filter(id=gl_account_id), user).first()
+            if acc:
+                gl_account_label = f"{acc.acno} - {acc.accname}"
+
+        rows = []
+        tot_ex_vat = Decimal("0.000")
+        tot_vat = Decimal("0.000")
+        tot_inc_vat = Decimal("0.000")
+
+        for idx, exp in enumerate(qs, start=1):
+            ex_vat = exp.amount_ex_vat if (exp.amount_ex_vat and exp.amount_ex_vat > 0) else (exp.amount or Decimal("0.000"))
+            vat_amt = exp.vat_amount or Decimal("0.000")
+            inc_vat = exp.total_incl_vat if (exp.total_incl_vat and exp.total_incl_vat > 0) else (ex_vat + vat_amt)
+
+            tot_ex_vat += ex_vat
+            tot_vat += vat_amt
+            tot_inc_vat += inc_vat
+
+            vr_dt = (
+                timezone.localtime(exp.created_at).strftime("%d/%m/%Y %I:%M %p")
+                if exp.created_at
+                else exp.expense_date.strftime("%d/%m/%Y")
+            )
+            ac_no = exp.gl_account.acno if exp.gl_account else ""
+            ac_name = (
+                exp.gl_account.accname
+                if exp.gl_account
+                else (exp.category.name if exp.category else "Uncategorized")
+            )
+            rows.append({
+                "sr_no": idx,
+                "id": exp.id,
+                "vrno": exp.expense_no,
+                "vr_date": str(exp.expense_date),
+                "vr_datetime": vr_dt,
+                "ac_no": ac_no,
+                "ac_name": ac_name,
+                "remark": exp.narration or exp.description or "",
+                "amt_ex_vat": float(ex_vat),
+                "vat_amt": float(vat_amt),
+                "amt_inc_vat": float(inc_vat),
+                "paid_to": exp.paid_to or "",
+                "vatin": exp.vatin or "",
+                "payment_mode": exp.payment_mode or "",
+            })
+
+        return Response({
+            "company": _get_company_header(request, user, branch_obj=branch_obj),
+            "period": {"from": str(from_date), "to": str(to_date)},
+            "gl_account_filter": gl_account_label,
+            "count": len(rows),
+            "rows": rows,
+            "totals": {
+                "amt_ex_vat": float(tot_ex_vat),
+                "vat_amt": float(tot_vat),
+                "amt_inc_vat": float(tot_inc_vat),
+            },
+        })
+
+
+# ----------------------------- Periodical Collection Report --------------------------------
+
+@extend_schema(
+    tags=["Reports: Collection"],
+    summary="Periodical Collection Report",
+    description=(
+        "Periodical Collection Report matching Sheet 4 & client voice notes:\n"
+        "- Opening Cash (cash balance up to the day before from_date)\n"
+        "- Cash, Visa, Bank collections + Total, plus Credit shown separately\n"
+        "- Product Delivered Summary (actual OrderItem totals, excluding 0-qty items)\n"
+        "- Product Collection Summary (actual OrderItem totals, excluding 0-qty items)\n"
+        "- Checked By / Approved By sign-off section on print"
+    ),
+    parameters=[
+        OpenApiParameter("from_date", OpenApiTypes.DATE, description="Start date (YYYY-MM-DD)"),
+        OpenApiParameter("to_date", OpenApiTypes.DATE, description="End date (YYYY-MM-DD)"),
+    ],
+)
+class PeriodicalCollectionReportView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    permission_map = {"GET": "orders.view_order"}
+
+    def get(self, request):
+        user = request.user
+        today = date.today()
+        from_date = _parse_date(request.query_params.get("from_date"), today)
+        to_date = _parse_date(request.query_params.get("to_date"), today)
+        D0 = Decimal("0.000")
+        branch_obj = _resolve_branch_filter(request, user)
+
+        orders_qs = _filter_by_org_branch(Order.objects.all(), user, branch_obj=branch_obj)
+        ledger = _compute_cash_ledger(user, from_date, to_date, branch_obj=branch_obj)
+        opening_cash = ledger["opening_cash"]
+        closing_cash = ledger["closing_cash"]
+
+        # ── Period Collections (include repayments by their actual mode) ──
+        period_payments = OrderPayment.objects.filter(
+            order__in=orders_qs,
+            created_at__date__gte=from_date,
+            created_at__date__lte=to_date,
+        )
+
+        cash_total = period_payments.filter(
+            Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
+        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
+
+        visa_total = period_payments.filter(
+            Q(payment_type="card") | Q(payment_type="repayment", repayment_type="card")
+        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
+
+        bank_total = period_payments.filter(
+            Q(payment_type__in=["upi", "wallet", "other"])
+            | Q(payment_type="repayment", repayment_type__in=["upi", "wallet", "other"])
+        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
+
+        credit_total = period_payments.filter(
+            payment_type="credit"
+        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
+
+        collected_total = cash_total + visa_total + bank_total
+
+        # ── Product Delivered Summary (Audio 2: actual OrderItem totals, qty > 0 only) ──
+        delivered_orders = orders_qs.filter(status__icontains="deliver").filter(
+            Q(delivery_date__gte=from_date, delivery_date__lte=to_date)
+            | Q(delivery_date__isnull=True, updated_at__date__gte=from_date, updated_at__date__lte=to_date)
+        )
+        delivered_items_qs = (
+            OrderItem.objects.filter(order__in=delivered_orders, quantity__gt=0)
+            .values("cloth_name")
+            .annotate(
+                total_qty=Coalesce(Sum("quantity"), 0),
+                total_amount=Coalesce(Sum("total"), D0, output_field=DecimalField()),
+            )
+            .filter(total_qty__gt=0)
+            .order_by("cloth_name")
+        )
+        delivered_rows = [
+            {
+                "item": r["cloth_name"] or "Item",
+                "qty": int(r["total_qty"] or 0),
+                "amount": float(r["total_amount"] or 0),
+            }
+            for r in delivered_items_qs
+        ]
+        delivered_total_amount = sum(r["amount"] for r in delivered_rows)
+        delivered_total_qty = sum(r["qty"] for r in delivered_rows)
+
+        # ── Product Collection Summary (Audio 1: same ditto for inward/collected orders) ──
+        collected_orders = orders_qs.filter(inward_date__gte=from_date, inward_date__lte=to_date)
+        collected_items_qs = (
+            OrderItem.objects.filter(order__in=collected_orders, quantity__gt=0)
+            .values("cloth_name")
+            .annotate(
+                total_qty=Coalesce(Sum("quantity"), 0),
+                total_amount=Coalesce(Sum("total"), D0, output_field=DecimalField()),
+            )
+            .filter(total_qty__gt=0)
+            .order_by("cloth_name")
+        )
+        collected_rows = [
+            {
+                "item": r["cloth_name"] or "Item",
+                "qty": int(r["total_qty"] or 0),
+                "amount": float(r["total_amount"] or 0),
+            }
+            for r in collected_items_qs
+        ]
+        collection_total_amount = sum(r["amount"] for r in collected_rows)
+        collection_total_qty = sum(r["qty"] for r in collected_rows)
+
+        company = _get_company_header(request, user, branch_obj=branch_obj)
+        return Response({
+            "company": company,
+            "branch_name": company["branch_name"],
+            "period": {"from": str(from_date), "to": str(to_date)},
+            "opening_cash": float(opening_cash),
+            "closing_cash": float(closing_cash),
+            "cash_outflows": float(ledger["cash_out"]),
+            "collections": {
+                "cash": float(cash_total),
+                "visa": float(visa_total),
+                "bank": float(bank_total),
+                "card_and_bank": float(visa_total + bank_total),
+                "total": float(collected_total),
+                "total_with_opening": float(opening_cash + collected_total),
+                "credit": float(credit_total),
+            },
+            "product_delivered_summary": {
+                "rows": delivered_rows,
+                "total_amount": round(delivered_total_amount, 3),
+                "total_quantity": delivered_total_qty,
+            },
+            "product_collection_summary": {
+                "rows": collected_rows,
+                "total_amount": round(collection_total_amount, 3),
+                "total_quantity": collection_total_qty,
+            },
+        })
+
+
+# ----------------------------- Daily Cash A/C Summary --------------------------------
+
+@extend_schema(
+    tags=["Reports: Daily Cash Summary"],
+    summary="Daily Cash A/C Summary",
+    description=(
+        "Single-day Daily Cash A/C Summary matching Sheet 5:\n"
+        "- Counter Sales (grouped by counter/cashier)\n"
+        "- Cash / Visa / Credit breakdown (Credit excluded from Cash & Visa total)\n"
+        "- Supplier Payments (grouped by supplier)\n"
+        "- Expenses (grouped by GL Expense Account)\n"
+        "- Cash Balance"
+    ),
+    parameters=[
+        OpenApiParameter("report_date", OpenApiTypes.DATE, description="Single day date (YYYY-MM-DD)"),
+        OpenApiParameter("from_date", OpenApiTypes.DATE, description="Alias for report_date (YYYY-MM-DD)"),
+    ],
+)
+class DailyCashSummaryReportView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated, HasAccessPermission]
+
+    permission_map = {"GET": "orders.view_order"}
+
+    def get(self, request):
+        user = request.user
+        today = date.today()
+        target_date = _parse_date(
+            request.query_params.get("report_date")
+            or request.query_params.get("from_date")
+            or request.query_params.get("date"),
+            today,
+        )
+        D0 = Decimal("0.000")
+        branch_obj = _resolve_branch_filter(request, user)
+
+        orders_qs = _filter_by_org_branch(Order.objects.all(), user, branch_obj=branch_obj)
+        expenses_qs = _filter_by_org_branch(
+            Expense.objects.filter(is_active=True, expense_date=target_date),
+            user,
+            branch_obj=branch_obj,
+        )
+        cash_purchases_qs = _filter_by_org_branch(
+            PurchaseInvoice.objects.filter(
+                is_active=True,
+                entry_type="purchase",
+                invoice_date=target_date,
+                paymode__iexact="cash",
+            ).exclude(status__iexact="cancelled"),
+            user,
+            branch_obj=branch_obj,
+        )
+        supplier_payments_qs = _filter_by_org_branch(
+            SupplierPayment.objects.filter(is_active=True, payment_date=target_date),
+            user,
+            branch_obj=branch_obj,
+        )
+
+        # ── Payments on target_date ────────────────────────────────────
+        day_payments = OrderPayment.objects.filter(
+            order__in=orders_qs,
+            created_at__date=target_date,
+        ).select_related("created_by", "order")
+
+        paid_non_credit = day_payments.exclude(payment_type="credit")
+
+        # Counter sales grouped by counter/cashier (or branch)
+        counter_map = {}
+        for pay in paid_non_credit:
+            counter_name = (
+                pay.created_by.username
+                if pay.created_by
+                else (pay.order.created_by.username if pay.order and pay.order.created_by else "Counter 1")
+            )
+            counter_map[counter_name] = counter_map.get(counter_name, D0) + (pay.received_amount or D0)
+
+        counter_items = [
+            {"label": name, "amount": float(amt)}
+            for name, amt in sorted(counter_map.items(), key=lambda x: x[0])
+        ]
+        counter_sales_total = sum(counter_map.values(), D0)
+
+        # Cash / Visa / Credit breakdown
+        total_cash_sales = day_payments.filter(
+            Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
+        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
+
+        total_visa_sales = day_payments.filter(
+            Q(payment_type__in=["card", "upi", "wallet", "other"])
+            | Q(payment_type="repayment", repayment_type__in=["card", "upi", "wallet", "other"])
+        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
+
+        total_credit_sales = day_payments.filter(
+            payment_type="credit"
+        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
+
+        total_cash_and_visa = total_cash_sales + total_visa_sales
+
+        # ── Supplier Payments (combine cash purchases + explicit SupplierPayment) ──
+        supplier_map = {}
+        cash_supplier_total = D0
+
+        for inv in cash_purchases_qs.select_related("supplier"):
+            sup_name = inv.supplier.name if inv.supplier else "Cash Supplier"
+            amt = inv.amount_inc_vat or D0
+            supplier_map[sup_name] = supplier_map.get(sup_name, D0) + amt
+            cash_supplier_total += amt
+
+        for sp in supplier_payments_qs.select_related("supplier"):
+            sup_name = sp.supplier.name if sp.supplier else "Supplier"
+            amt = sp.amount or D0
+            supplier_map[sup_name] = supplier_map.get(sup_name, D0) + amt
+            if (sp.paymode or "").strip().lower() == "cash":
+                cash_supplier_total += amt
+
+        supplier_payment_items = [
+            {"label": name, "amount": float(amt)}
+            for name, amt in sorted(supplier_map.items(), key=lambda x: x[0])
+        ]
+        supplier_payment_total = sum(supplier_map.values(), D0)
+
+        # ── Expenses grouped by GL Account / Category ──────────────────
+        expense_map = {}
+        cash_expense_total = D0
+        for exp in expenses_qs.select_related("gl_account", "category"):
+            head = (
+                exp.gl_account.accname
+                if exp.gl_account
+                else (exp.category.name if exp.category else (exp.narration or "Other Expense"))
+            )
+            amt = exp.total_incl_vat if (exp.total_incl_vat and exp.total_incl_vat > 0) else (exp.amount or D0)
+            expense_map[head] = expense_map.get(head, D0) + amt
+            if (exp.payment_mode or "").strip().lower() == "cash":
+                cash_expense_total += amt
+
+        expense_items = [
+            {"label": name, "amount": float(amt)}
+            for name, amt in sorted(expense_map.items(), key=lambda x: x[0])
+        ]
+        expenses_total = sum(expense_map.values(), D0)
+
+        # ── Items / Services Sold breakdown (Z-Report style, read-only from OrderItem) ──
+        day_order_items = OrderItem.objects.filter(
+            order__in=orders_qs.filter(inward_date=target_date)
+        ).only("cloth_name", "cloth_arabic_name", "service_name", "quantity", "price", "total")
+
+        item_service_map = {}
+        items_sold_total_qty = 0
+        items_sold_total_amount = D0
+        for oi in day_order_items:
+            cname = (oi.cloth_name or "Item").strip()
+            car = (oi.cloth_arabic_name or "").strip()
+            sname = (oi.service_name or "General").strip()
+            key = (cname, car, sname)
+            qty = int(oi.quantity or 0)
+            amt = oi.total if (oi.total and oi.total > 0) else (oi.price or D0)
+            if key not in item_service_map:
+                item_service_map[key] = {"qty": 0, "amount": D0}
+            item_service_map[key]["qty"] += qty
+            item_service_map[key]["amount"] += amt
+            items_sold_total_qty += qty
+            items_sold_total_amount += amt
+
+        items_sold_list = [
+            {
+                "cloth_name": cname,
+                "cloth_arabic_name": car,
+                "service_name": sname,
+                "label": f"{cname} - {sname}" if sname else cname,
+                "qty": vals["qty"],
+                "amount": float(vals["amount"]),
+            }
+            for (cname, car, sname), vals in sorted(
+                item_service_map.items(),
+                key=lambda x: (-x[1]["amount"], x[0][0], x[0][2]),
+            )
+        ]
+
+        # Match Sheet 5 formula: Cash & Visa Total - Supplier Payments - Expenses
+        # Plus true Daily Cash Ledger Opening & Closing Balances (Audio 3)
+        ledger = _compute_cash_ledger(user, target_date, target_date, branch_obj=branch_obj)
+        cash_balance = total_cash_and_visa - supplier_payment_total - expenses_total
+        cash_only_balance = total_cash_sales - cash_supplier_total - cash_expense_total
+
+        return Response({
+            "company": _get_company_header(request, user, branch_obj=branch_obj),
+            "report_date": str(target_date),
+            "opening_cash_balance": float(ledger["opening_cash"]),
+            "counter_sales": {
+                "total": float(counter_sales_total),
+                "items": counter_items,
+            },
+            "payment_breakdown": {
+                "total_cash_and_visa": float(total_cash_and_visa),
+                "total_visa_sales": float(total_visa_sales),
+                "total_cash_sales": float(total_cash_sales),
+                "total_credit_sales": float(total_credit_sales),
+            },
+            "supplier_payments": {
+                "total": float(supplier_payment_total),
+                "items": supplier_payment_items,
+            },
+            "expenses": {
+                "total": float(expenses_total),
+                "items": expense_items,
+            },
+            "cash_handovers": {
+                "total": float(ledger["period_cash_credits"]),
+                "items": ledger["cash_handovers"],
+            },
+            "cash_additions": {
+                "total": float(ledger["period_cash_debits"]),
+                "items": ledger["cash_additions"],
+            },
+            "items_sold": {
+                "total_qty": items_sold_total_qty,
+                "total_amount": float(items_sold_total_amount),
+                "items": items_sold_list,
+            },
+            "day_cash_in": float(ledger["cash_in"]),
+            "day_cash_out": float(ledger["cash_out"]),
+            "cash_balance": float(cash_balance),
+            "cash_only_balance": float(cash_only_balance),
+            "closing_cash_balance": float(ledger["closing_cash"]),
+        })
