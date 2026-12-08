@@ -1501,7 +1501,9 @@ class DailyCashSummaryReportView(APIView):
         user = request.user
         today = date.today()
         target_date = _parse_date(
-            request.query_params.get("report_date") or request.query_params.get("from_date"),
+            request.query_params.get("report_date")
+            or request.query_params.get("from_date")
+            or request.query_params.get("date"),
             today,
         )
         D0 = Decimal("0.000")
@@ -1612,6 +1614,43 @@ class DailyCashSummaryReportView(APIView):
         ]
         expenses_total = sum(expense_map.values(), D0)
 
+        # ── Items / Services Sold breakdown (Z-Report style, read-only from OrderItem) ──
+        day_order_items = OrderItem.objects.filter(
+            order__in=orders_qs.filter(inward_date=target_date)
+        ).only("cloth_name", "cloth_arabic_name", "service_name", "quantity", "price", "total")
+
+        item_service_map = {}
+        items_sold_total_qty = 0
+        items_sold_total_amount = D0
+        for oi in day_order_items:
+            cname = (oi.cloth_name or "Item").strip()
+            car = (oi.cloth_arabic_name or "").strip()
+            sname = (oi.service_name or "General").strip()
+            key = (cname, car, sname)
+            qty = int(oi.quantity or 0)
+            amt = oi.total if (oi.total and oi.total > 0) else (oi.price or D0)
+            if key not in item_service_map:
+                item_service_map[key] = {"qty": 0, "amount": D0}
+            item_service_map[key]["qty"] += qty
+            item_service_map[key]["amount"] += amt
+            items_sold_total_qty += qty
+            items_sold_total_amount += amt
+
+        items_sold_list = [
+            {
+                "cloth_name": cname,
+                "cloth_arabic_name": car,
+                "service_name": sname,
+                "label": f"{cname} - {sname}" if sname else cname,
+                "qty": vals["qty"],
+                "amount": float(vals["amount"]),
+            }
+            for (cname, car, sname), vals in sorted(
+                item_service_map.items(),
+                key=lambda x: (-x[1]["amount"], x[0][0], x[0][2]),
+            )
+        ]
+
         # Match Sheet 5 formula: Cash & Visa Total - Supplier Payments - Expenses
         # Plus true Daily Cash Ledger Opening & Closing Balances (Audio 3)
         ledger = _compute_cash_ledger(user, target_date, target_date, branch_obj=branch_obj)
@@ -1647,6 +1686,11 @@ class DailyCashSummaryReportView(APIView):
             "cash_additions": {
                 "total": float(ledger["period_cash_debits"]),
                 "items": ledger["cash_additions"],
+            },
+            "items_sold": {
+                "total_qty": items_sold_total_qty,
+                "total_amount": float(items_sold_total_amount),
+                "items": items_sold_list,
             },
             "day_cash_in": float(ledger["cash_in"]),
             "day_cash_out": float(ledger["cash_out"]),
