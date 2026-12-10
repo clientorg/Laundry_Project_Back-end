@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from django.db.models import OuterRef, Subquery
@@ -79,6 +79,9 @@ def _get_company_header(request, user, branch_obj=None):
             val = getattr(org, field, None)
         return val or default
 
+    start_t = _pick("report_start_time", None)
+    end_t = _pick("report_end_time", None)
+
     return {
         "name": org.name if org else (branch.name if branch else ""),
         "name_ar": "",
@@ -91,11 +94,44 @@ def _get_company_header(request, user, branch_obj=None):
         "email": _pick("contact_email"),
         "vat_registration_number": _pick("vat_registration_number"),
         "currency_code": _pick("currency_code", "OMR"),
+        "report_start_time": start_t.strftime("%H:%M") if start_t else "",
+        "report_end_time": end_t.strftime("%H:%M") if end_t else "",
         "branch_id": branch.id if branch else None,
         "branch_name": branch_label,
         "generated_by": user.username,
         "generated_at": timezone.localtime(timezone.now()).strftime("%d/%m/%Y %I:%M %p"),
     }
+
+
+def _get_org_report_times(user, branch_obj=None):
+    """Return configured (report_start_time, report_end_time) from branch or parent org."""
+    org = user.organization
+    branch = branch_obj
+    if not org:
+        branch = branch_obj or user.branches.select_related("parent").first()
+        org = branch.parent if (branch and branch.parent) else branch
+    active = branch or org
+    start_t = getattr(active, "report_start_time", None) if active else None
+    end_t = getattr(active, "report_end_time", None) if active else None
+    if not start_t and org:
+        start_t = getattr(org, "report_start_time", None)
+    if not end_t and org:
+        end_t = getattr(org, "report_end_time", None)
+    return start_t, end_t
+
+
+def _parse_time(value, fallback=None):
+    if not value:
+        return fallback
+    if isinstance(value, time):
+        return value
+    s = str(value).strip()
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return datetime.strptime(s, fmt).time()
+        except ValueError:
+            continue
+    return fallback
 
 
 def _expense_ex_vat_expr(D0):
@@ -114,13 +150,23 @@ def _expense_inc_vat_expr(D0):
     )
 
 
-def _compute_cash_ledger(user, from_date, to_date, branch_obj=None):
+def _compute_cash_ledger(
+    user,
+    from_date,
+    to_date,
+    branch_obj=None,
+    start_dt=None,
+    end_dt=None,
+    end_inclusive=True,
+):
     """
-    Compute Opening Cash (up to day before `from_date`), period Cash In/Out
+    Compute Opening Cash (strictly before `from_date` or `start_dt`), period Cash In/Out
     (including manual Cash A/C journal handovers/withdrawals in ACC_TRAN_DETA),
-    and Closing Cash (end of `to_date`). Guarantees Day D closing == Day D+1 opening.
+    and Closing Cash (end of `to_date` or `end_dt`). Guarantees Day D closing == Day D+1 opening.
     """
     D0 = Decimal("0.000")
+    use_dt = start_dt is not None and end_dt is not None
+    end_lookup = "lte" if end_inclusive else "lt"
 
     orders_qs = _filter_by_org_branch(Order.objects.all(), user, branch_obj=branch_obj)
     expenses_qs = _filter_by_org_branch(Expense.objects.filter(is_active=True), user, branch_obj=branch_obj)
@@ -145,45 +191,49 @@ def _compute_cash_ledger(user, from_date, to_date, branch_obj=None):
         branch_obj=branch_obj,
     )
 
-    # ── Prior balances strictly before from_date (Opening Cash) ────────
+    def _prior_filter(qs, date_field):
+        if use_dt:
+            return qs.filter(created_at__lt=start_dt)
+        return qs.filter(**{f"{date_field}__lt": from_date})
+
+    def _period_filter(qs, date_field):
+        if use_dt:
+            return qs.filter(**{"created_at__gte": start_dt, f"created_at__{end_lookup}": end_dt})
+        return qs.filter(**{f"{date_field}__gte": from_date, f"{date_field}__lte": to_date})
+
+    # ── Prior balances strictly before period start (Opening Cash) ─────
     base_cash_opening = cash_accounts.aggregate(
         t=Coalesce(Sum("opening_balance"), D0, output_field=DecimalField())
     )["t"]
-    prior_cash_payments = OrderPayment.objects.filter(
-        order__in=orders_qs,
-        created_at__date__lt=from_date,
-    ).filter(
+    prior_pay_qs = OrderPayment.objects.filter(order__in=orders_qs)
+    prior_pay_qs = prior_pay_qs.filter(created_at__lt=start_dt) if use_dt else prior_pay_qs.filter(created_at__date__lt=from_date)
+    prior_cash_payments = prior_pay_qs.filter(
         Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
     ).aggregate(
         t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField())
     )["t"]
-    prior_cash_expenses = expenses_qs.filter(
-        expense_date__lt=from_date,
+    prior_cash_expenses = _prior_filter(expenses_qs, "expense_date").filter(
         payment_mode__iexact="cash",
     ).aggregate(
         t=Coalesce(Sum(_expense_inc_vat_expr(D0)), D0, output_field=DecimalField())
     )["t"]
-    prior_cash_purchases = purchases_qs.filter(
+    prior_cash_purchases = _prior_filter(purchases_qs, "invoice_date").filter(
         entry_type="purchase",
-        invoice_date__lt=from_date,
         paymode__iexact="cash",
     ).aggregate(
         t=Coalesce(Sum("amount_inc_vat"), D0, output_field=DecimalField())
     )["t"]
-    prior_cash_sup_pay = supplier_payments_qs.filter(
-        payment_date__lt=from_date,
+    prior_cash_sup_pay = _prior_filter(supplier_payments_qs, "payment_date").filter(
         paymode__iexact="cash",
     ).aggregate(
         t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
     )["t"]
-    prior_cash_debits = cash_tran_details.filter(
-        voucher_date__lt=from_date,
+    prior_cash_debits = _prior_filter(cash_tran_details, "voucher_date").filter(
         dc_flag="Debit",
     ).aggregate(
         t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
     )["t"]
-    prior_cash_credits = cash_tran_details.filter(
-        voucher_date__lt=from_date,
+    prior_cash_credits = _prior_filter(cash_tran_details, "voucher_date").filter(
         dc_flag="Credit",
     ).aggregate(
         t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
@@ -199,47 +249,39 @@ def _compute_cash_ledger(user, from_date, to_date, branch_obj=None):
         - prior_cash_sup_pay
     )
 
-    # ── Period cash inflows & outflows [from_date .. to_date] ──────────
-    period_cash_payments = OrderPayment.objects.filter(
-        order__in=orders_qs,
-        created_at__date__gte=from_date,
-        created_at__date__lte=to_date,
-    ).filter(
+    # ── Period cash inflows & outflows ─────────────────────────────────
+    period_pay_qs = OrderPayment.objects.filter(order__in=orders_qs)
+    if use_dt:
+        period_pay_qs = period_pay_qs.filter(**{"created_at__gte": start_dt, f"created_at__{end_lookup}": end_dt})
+    else:
+        period_pay_qs = period_pay_qs.filter(created_at__date__gte=from_date, created_at__date__lte=to_date)
+
+    period_cash_payments = period_pay_qs.filter(
         Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
     ).aggregate(
         t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField())
     )["t"]
-    period_cash_expenses = expenses_qs.filter(
-        expense_date__gte=from_date,
-        expense_date__lte=to_date,
+    period_cash_expenses = _period_filter(expenses_qs, "expense_date").filter(
         payment_mode__iexact="cash",
     ).aggregate(
         t=Coalesce(Sum(_expense_inc_vat_expr(D0)), D0, output_field=DecimalField())
     )["t"]
-    period_cash_purchases = purchases_qs.filter(
+    period_cash_purchases = _period_filter(purchases_qs, "invoice_date").filter(
         entry_type="purchase",
-        invoice_date__gte=from_date,
-        invoice_date__lte=to_date,
         paymode__iexact="cash",
     ).aggregate(
         t=Coalesce(Sum("amount_inc_vat"), D0, output_field=DecimalField())
     )["t"]
-    period_cash_sup_pay = supplier_payments_qs.filter(
-        payment_date__gte=from_date,
-        payment_date__lte=to_date,
+    period_cash_sup_pay = _period_filter(supplier_payments_qs, "payment_date").filter(
         paymode__iexact="cash",
     ).aggregate(
         t=Coalesce(Sum("amount"), D0, output_field=DecimalField())
     )["t"]
 
-    period_debits_qs = cash_tran_details.filter(
-        voucher_date__gte=from_date,
-        voucher_date__lte=to_date,
+    period_debits_qs = _period_filter(cash_tran_details, "voucher_date").filter(
         dc_flag="Debit",
     ).select_related("acc_tran", "account")
-    period_credits_qs = cash_tran_details.filter(
-        voucher_date__gte=from_date,
-        voucher_date__lte=to_date,
+    period_credits_qs = _period_filter(cash_tran_details, "voucher_date").filter(
         dc_flag="Credit",
     ).select_related("acc_tran", "account")
 
@@ -1539,25 +1581,124 @@ class PeriodicalCollectionReportView(APIView):
 
     permission_map = {"GET": "orders.view_order"}
 
+    @staticmethod
+    def _build_product_summary(order_qs):
+        D0 = Decimal("0.000")
+        items_qs = OrderItem.objects.filter(
+            order__in=order_qs, quantity__gt=0
+        ).only("cloth_name", "cloth_arabic_name", "service_name", "quantity", "price", "total")
+
+        grouped = {}
+        total_qty = 0
+        total_amt = D0
+        for oi in items_qs:
+            cname = (oi.cloth_name or "Item").strip()
+            car = (oi.cloth_arabic_name or "").strip()
+            sname = (oi.service_name or "").strip()
+            key = (cname, car, sname)
+            qty = int(oi.quantity or 0)
+            amt = oi.total if (oi.total and oi.total > 0) else (oi.price or D0)
+            if key not in grouped:
+                grouped[key] = {"qty": 0, "amount": D0}
+            grouped[key]["qty"] += qty
+            grouped[key]["amount"] += amt
+            total_qty += qty
+            total_amt += amt
+
+        rows = [
+            {
+                "item": f"{cname} - {sname}" if sname else cname,
+                "cloth_name": cname,
+                "cloth_arabic_name": car,
+                "service_name": sname,
+                "qty": vals["qty"],
+                "amount": float(vals["amount"]),
+            }
+            for (cname, car, sname), vals in sorted(
+                grouped.items(), key=lambda x: (-x[1]["amount"], x[0][0], x[0][2])
+            )
+        ]
+        return {
+            "rows": rows,
+            "total_amount": round(float(total_amt), 3),
+            "total_quantity": total_qty,
+        }
+
     def get(self, request):
         user = request.user
         today = date.today()
-        from_date = _parse_date(request.query_params.get("from_date"), today)
-        to_date = _parse_date(request.query_params.get("to_date"), today)
         D0 = Decimal("0.000")
         branch_obj = _resolve_branch_filter(request, user)
 
+        org_start_t, org_end_t = _get_org_report_times(user, branch_obj=branch_obj)
+        req_from_time = _parse_time(request.query_params.get("from_time"), None)
+        req_to_time = _parse_time(request.query_params.get("to_time"), None)
+
+        effective_from_time = req_from_time or org_start_t
+        effective_to_time = req_to_time or org_end_t
+
+        from_date = _parse_date(request.query_params.get("from_date"), today)
+        default_to_date = (
+            from_date + timedelta(days=1)
+            if (effective_from_time and effective_to_time and effective_to_time <= effective_from_time)
+            else from_date
+        )
+        to_date = _parse_date(request.query_params.get("to_date"), default_to_date)
+
+        # With / Without Opening Balance option (default: true = With Opening Balance)
+        inc_param = (request.query_params.get("include_opening") or "true").strip().lower()
+        include_opening = inc_param not in ("0", "false", "no", "without")
+
+        use_time_window = (
+            effective_from_time is not None or effective_to_time is not None
+        )
+        start_time_val = effective_from_time or time(0, 0, 0)
+        end_time_val = effective_to_time or time(23, 59, 59)
+        if use_time_window and start_time_val == time(0, 0, 0) and (
+            end_time_val.hour == 23 and end_time_val.minute == 59
+        ):
+            use_time_window = False
+
+        start_dt = None
+        end_dt = None
+        end_inclusive = True
+        if use_time_window:
+            start_dt = timezone.make_aware(datetime.combine(from_date, start_time_val))
+            end_dt = timezone.make_aware(datetime.combine(to_date, end_time_val))
+            end_inclusive = end_time_val.hour == 23 and end_time_val.minute == 59
+
+        end_lookup = "lte" if end_inclusive else "lt"
+
         orders_qs = _filter_by_org_branch(Order.objects.all(), user, branch_obj=branch_obj)
-        ledger = _compute_cash_ledger(user, from_date, to_date, branch_obj=branch_obj)
-        opening_cash = ledger["opening_cash"]
-        closing_cash = ledger["closing_cash"]
+        ledger = _compute_cash_ledger(
+            user,
+            from_date,
+            to_date,
+            branch_obj=branch_obj,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            end_inclusive=end_inclusive,
+        )
+
+        if include_opening:
+            opening_cash = ledger["opening_cash"]
+            closing_cash = ledger["closing_cash"]
+        else:
+            # Without Opening Balance: start as fresh period (opening = 0, closing = period net cash)
+            opening_cash = D0
+            closing_cash = ledger["cash_in"] - ledger["cash_out"]
 
         # ── Period Collections (include repayments by their actual mode) ──
-        period_payments = OrderPayment.objects.filter(
-            order__in=orders_qs,
-            created_at__date__gte=from_date,
-            created_at__date__lte=to_date,
-        )
+        period_payments = OrderPayment.objects.filter(order__in=orders_qs)
+        if use_time_window:
+            period_payments = period_payments.filter(
+                **{"created_at__gte": start_dt, f"created_at__{end_lookup}": end_dt}
+            )
+        else:
+            period_payments = period_payments.filter(
+                created_at__date__gte=from_date,
+                created_at__date__lte=to_date,
+            )
 
         cash_total = period_payments.filter(
             Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
@@ -1578,63 +1719,70 @@ class PeriodicalCollectionReportView(APIView):
 
         collected_total = cash_total + visa_total + bank_total
 
-        # ── Product Delivered Summary (Audio 2: actual OrderItem totals, qty > 0 only) ──
-        delivered_orders = orders_qs.filter(status__icontains="deliver").filter(
-            Q(delivery_date__gte=from_date, delivery_date__lte=to_date)
-            | Q(delivery_date__isnull=True, updated_at__date__gte=from_date, updated_at__date__lte=to_date)
-        )
-        delivered_items_qs = (
-            OrderItem.objects.filter(order__in=delivered_orders, quantity__gt=0)
-            .values("cloth_name")
-            .annotate(
-                total_qty=Coalesce(Sum("quantity"), 0),
-                total_amount=Coalesce(Sum("total"), D0, output_field=DecimalField()),
+        # ── Products Delivered Summary (qty > 0 only) ─────────────────────
+        if use_time_window:
+            delivered_orders = orders_qs.filter(status__icontains="deliver").filter(
+                **{"updated_at__gte": start_dt, f"updated_at__{end_lookup}": end_dt}
             )
-            .filter(total_qty__gt=0)
-            .order_by("cloth_name")
-        )
-        delivered_rows = [
-            {
-                "item": r["cloth_name"] or "Item",
-                "qty": int(r["total_qty"] or 0),
-                "amount": float(r["total_amount"] or 0),
-            }
-            for r in delivered_items_qs
-        ]
-        delivered_total_amount = sum(r["amount"] for r in delivered_rows)
-        delivered_total_qty = sum(r["qty"] for r in delivered_rows)
+            received_orders = orders_qs.filter(
+                **{"created_at__gte": start_dt, f"created_at__{end_lookup}": end_dt}
+            )
+        else:
+            delivered_orders = orders_qs.filter(status__icontains="deliver").filter(
+                Q(delivery_date__gte=from_date, delivery_date__lte=to_date)
+                | Q(delivery_date__isnull=True, updated_at__date__gte=from_date, updated_at__date__lte=to_date)
+            )
+            received_orders = orders_qs.filter(inward_date__gte=from_date, inward_date__lte=to_date)
 
-        # ── Product Collection Summary (Audio 1: same ditto for inward/collected orders) ──
-        collected_orders = orders_qs.filter(inward_date__gte=from_date, inward_date__lte=to_date)
-        collected_items_qs = (
-            OrderItem.objects.filter(order__in=collected_orders, quantity__gt=0)
-            .values("cloth_name")
-            .annotate(
-                total_qty=Coalesce(Sum("quantity"), 0),
-                total_amount=Coalesce(Sum("total"), D0, output_field=DecimalField()),
-            )
-            .filter(total_qty__gt=0)
-            .order_by("cloth_name")
+        delivered_summary = self._build_product_summary(delivered_orders)
+        received_summary = self._build_product_summary(received_orders)
+
+        drawer_movements = []
+        for a in ledger["cash_additions"]:
+            drawer_movements.append({"type": "in", "vrno": a["vrno"], "label": a["label"], "amount": a["amount"]})
+        for h in ledger["cash_handovers"]:
+            drawer_movements.append({"type": "out", "vrno": h["vrno"], "label": h["label"], "amount": h["amount"]})
+
+        from_display = (
+            datetime.combine(from_date, start_time_val).strftime("%d %b %Y %I:%M %p")
+            if use_time_window
+            else from_date.strftime("%d %b %Y")
         )
-        collected_rows = [
-            {
-                "item": r["cloth_name"] or "Item",
-                "qty": int(r["total_qty"] or 0),
-                "amount": float(r["total_amount"] or 0),
-            }
-            for r in collected_items_qs
-        ]
-        collection_total_amount = sum(r["amount"] for r in collected_rows)
-        collection_total_qty = sum(r["qty"] for r in collected_rows)
+        to_display = (
+            datetime.combine(to_date, end_time_val).strftime("%d %b %Y %I:%M %p")
+            if use_time_window
+            else to_date.strftime("%d %b %Y")
+        )
 
         company = _get_company_header(request, user, branch_obj=branch_obj)
         return Response({
             "company": company,
             "branch_name": company["branch_name"],
-            "period": {"from": str(from_date), "to": str(to_date)},
+            "include_opening": include_opening,
+            "period": {
+                "from": str(from_date),
+                "to": str(to_date),
+                "from_time": start_time_val.strftime("%H:%M") if use_time_window else "",
+                "to_time": end_time_val.strftime("%H:%M") if use_time_window else "",
+                "from_display": from_display,
+                "to_display": to_display,
+                "use_time_window": use_time_window,
+            },
             "opening_cash": float(opening_cash),
             "closing_cash": float(closing_cash),
+            "cash_inflows": float(ledger["cash_in"]),
             "cash_outflows": float(ledger["cash_out"]),
+            "period_cash_expenses": float(ledger["period_cash_expenses"]),
+            "period_cash_supplier_payments": float(ledger["period_cash_supplier_payments"]),
+            "cash_handovers": {
+                "total": float(ledger["period_cash_credits"]),
+                "items": ledger["cash_handovers"],
+            },
+            "cash_additions": {
+                "total": float(ledger["period_cash_debits"]),
+                "items": ledger["cash_additions"],
+            },
+            "drawer_movements": drawer_movements,
             "collections": {
                 "cash": float(cash_total),
                 "visa": float(visa_total),
@@ -1644,16 +1792,9 @@ class PeriodicalCollectionReportView(APIView):
                 "total_with_opening": float(opening_cash + collected_total),
                 "credit": float(credit_total),
             },
-            "product_delivered_summary": {
-                "rows": delivered_rows,
-                "total_amount": round(delivered_total_amount, 3),
-                "total_quantity": delivered_total_qty,
-            },
-            "product_collection_summary": {
-                "rows": collected_rows,
-                "total_amount": round(collection_total_amount, 3),
-                "total_quantity": collection_total_qty,
-            },
+            "product_delivered_summary": delivered_summary,
+            "product_received_summary": received_summary,
+            "product_collection_summary": received_summary,
         })
 
 

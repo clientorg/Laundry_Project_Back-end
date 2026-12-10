@@ -64,6 +64,17 @@ class Organization(models.Model):
         verbose_name="Mark as Ready",
     )
 
+    report_start_time = models.TimeField(
+        blank=True,
+        null=True,
+        help_text="Default business day start time for reports (e.g. 06:00).",
+    )
+    report_end_time = models.TimeField(
+        blank=True,
+        null=True,
+        help_text="Default business day end time for reports (e.g. 06:00 next day).",
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

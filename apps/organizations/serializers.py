@@ -17,11 +17,22 @@ from apps.organizations.services.subscription_service import (
 )
 
 
+class NullableTimeField(serializers.TimeField):
+    """Accept empty string from multipart FormData as None."""
+
+    def to_internal_value(self, value):
+        if value in ("", None):
+            return None
+        return super().to_internal_value(value)
+
+
 class BranchSerializer(serializers.ModelSerializer):
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     updated_by = serializers.PrimaryKeyRelatedField(read_only=True)
     created_by_name = serializers.SerializerMethodField()
     updated_by_name = serializers.SerializerMethodField()
+    report_start_time = NullableTimeField(required=False, allow_null=True)
+    report_end_time = NullableTimeField(required=False, allow_null=True)
 
     class Meta:
         model = Branch
@@ -34,6 +45,8 @@ class BranchSerializer(serializers.ModelSerializer):
             "place",
             "cr_number",
             "mark_as_ready",
+            "report_start_time",
+            "report_end_time",
             "currency_code",
             "service_vat_percent",
             "vat_registration_number",
@@ -110,6 +123,8 @@ class OrganizationSerializer(serializers.ModelSerializer):
     updated_by = serializers.PrimaryKeyRelatedField(read_only=True)
     created_by_name = serializers.SerializerMethodField()
     updated_by_name = serializers.SerializerMethodField()
+    report_start_time = NullableTimeField(required=False, allow_null=True)
+    report_end_time = NullableTimeField(required=False, allow_null=True)
 
     active_plan = serializers.SerializerMethodField()
 
@@ -124,6 +139,8 @@ class OrganizationSerializer(serializers.ModelSerializer):
             "place",
             "cr_number",
             "mark_as_ready",
+            "report_start_time",
+            "report_end_time",
             "address",
             "contact_name",
             "contact_mobile_number",
