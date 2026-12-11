@@ -1573,6 +1573,14 @@ class ExpenseReportView(APIView):
     parameters=[
         OpenApiParameter("from_date", OpenApiTypes.DATE, description="Start date (YYYY-MM-DD)"),
         OpenApiParameter("to_date", OpenApiTypes.DATE, description="End date (YYYY-MM-DD)"),
+        OpenApiParameter(
+            "defaults_only",
+            OpenApiTypes.BOOL,
+            description="Return the default end date and configured times without running the report",
+        ),
+        OpenApiParameter(
+            "include_opening", OpenApiTypes.BOOL, description="Include opening balance (default: false)"
+        ),
     ],
 )
 class PeriodicalCollectionReportView(APIView):
@@ -1643,10 +1651,15 @@ class PeriodicalCollectionReportView(APIView):
             if (effective_from_time and effective_to_time and effective_to_time <= effective_from_time)
             else from_date
         )
+        if request.query_params.get("defaults_only") == "true":
+            return Response({
+                "to_date": default_to_date.isoformat(),
+                "from_time": org_start_t.strftime("%H:%M") if org_start_t else "",
+                "to_time": org_end_t.strftime("%H:%M") if org_end_t else "",
+            })
         to_date = _parse_date(request.query_params.get("to_date"), default_to_date)
 
-        # With / Without Opening Balance option (default: true = With Opening Balance)
-        inc_param = (request.query_params.get("include_opening") or "true").strip().lower()
+        inc_param = (request.query_params.get("include_opening") or "false").strip().lower()
         include_opening = inc_param not in ("0", "false", "no", "without")
 
         use_time_window = (
