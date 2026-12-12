@@ -160,6 +160,7 @@ def _compute_cash_ledger(
     start_dt=None,
     end_dt=None,
     end_inclusive=True,
+    opening_due_receipts=None,
 ):
     """
     Compute Opening Cash (strictly before `from_date` or `start_dt`), period Cash In/Out
@@ -203,6 +204,19 @@ def _compute_cash_ledger(
             return qs.filter(**{"created_at__gte": start_dt, f"created_at__{end_lookup}": end_dt})
         return qs.filter(**{f"{date_field}__gte": from_date, f"{date_field}__lte": to_date})
 
+    prior_opening_due_cash = D0
+    period_opening_due = {"cash": D0, "card": D0}
+    if opening_due_receipts is not None:
+        prior_opening_due_cash = _prior_filter(
+            opening_due_receipts.filter(payment_mode="cash"), "created_at__date"
+        ).aggregate(total=Sum("opening_due_amount", default=D0))["total"]
+        period_opening_due = _period_filter(
+            opening_due_receipts, "created_at__date"
+        ).aggregate(
+            cash=Sum("opening_due_amount", filter=Q(payment_mode="cash"), default=D0),
+            card=Sum("opening_due_amount", filter=Q(payment_mode="card"), default=D0),
+        )
+
     # ── Prior balances strictly before period start (Opening Cash) ─────
     base_cash_opening = cash_accounts.aggregate(
         t=Coalesce(Sum("opening_balance"), D0, output_field=DecimalField())
@@ -244,6 +258,7 @@ def _compute_cash_ledger(
     opening_cash = (
         base_cash_opening
         + prior_cash_payments
+        + prior_opening_due_cash
         + prior_cash_debits
         - prior_cash_credits
         - prior_cash_expenses
@@ -320,13 +335,14 @@ def _compute_cash_ledger(
         for d in period_debits_qs
     ]
 
-    cash_in = period_cash_payments + period_cash_debits
+    cash_in = period_cash_payments + period_opening_due["cash"] + period_cash_debits
     cash_out = period_cash_expenses + period_cash_purchases + period_cash_sup_pay + period_cash_credits
     closing_cash = opening_cash + cash_in - cash_out
 
     return {
         "opening_cash": opening_cash,
         "period_cash_payments": period_cash_payments,
+        "period_opening_due_receipts": period_opening_due,
         "period_cash_debits": period_cash_debits,
         "period_cash_credits": period_cash_credits,
         "period_cash_expenses": period_cash_expenses,
@@ -1568,6 +1584,7 @@ class ExpenseReportView(APIView):
         "Periodical Collection Report matching Sheet 4 & client voice notes:\n"
         "- Opening Cash (cash balance up to the day before from_date)\n"
         "- Cash, Visa, Bank collections + Total, plus Credit shown separately\n"
+        "- Cash and card customer receipts included in collections\n"
         "- Product Delivered Summary (actual OrderItem totals, excluding 0-qty items)\n"
         "- Product Collection Summary (actual OrderItem totals, excluding 0-qty items)\n"
         "- Checked By / Approved By sign-off section on print"
@@ -1685,6 +1702,10 @@ class PeriodicalCollectionReportView(APIView):
         end_lookup = "lte" if end_inclusive else "lt"
 
         orders_qs = _filter_by_org_branch(Order.objects.all(), user, branch_obj=branch_obj)
+        customers_qs = _filter_by_org_branch(Customer.objects.all(), user, branch_obj=branch_obj)
+        opening_due_receipts = CustomerPayment.objects.filter(
+            customer__in=customers_qs, opening_due_amount__gt=0
+        )
         ledger = _compute_cash_ledger(
             user,
             from_date,
@@ -1693,6 +1714,7 @@ class PeriodicalCollectionReportView(APIView):
             start_dt=start_dt,
             end_dt=end_dt,
             end_inclusive=end_inclusive,
+            opening_due_receipts=opening_due_receipts,
         )
 
         if include_opening:
@@ -1715,23 +1737,27 @@ class PeriodicalCollectionReportView(APIView):
                 created_at__date__lte=to_date,
             )
 
-        cash_total = period_payments.filter(
-            Q(payment_type="cash") | Q(payment_type="repayment", repayment_type="cash")
-        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
-
-        visa_total = period_payments.filter(
-            Q(payment_type="card") | Q(payment_type="repayment", repayment_type="card")
-        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
-
-        bank_total = period_payments.filter(
-            Q(payment_type__in=["upi", "wallet", "other"])
-            | Q(payment_type="repayment", repayment_type__in=["upi", "wallet", "other"])
-        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
-
-        credit_total = period_payments.filter(
-            payment_type="credit"
-        ).aggregate(t=Coalesce(Sum("received_amount"), D0, output_field=DecimalField()))["t"]
-
+        cash_repayment = Q(payment_type="repayment", repayment_type="cash")
+        card_repayment = Q(payment_type="repayment", repayment_type="card")
+        bank_modes = ["upi", "wallet", "other"]
+        payment_totals = period_payments.aggregate(
+            cash=Sum("received_amount", filter=Q(payment_type="cash") | cash_repayment, default=D0),
+            card=Sum("received_amount", filter=Q(payment_type="card") | card_repayment, default=D0),
+            bank=Sum(
+                "received_amount",
+                filter=Q(payment_type__in=bank_modes)
+                | Q(payment_type="repayment", repayment_type__in=bank_modes),
+                default=D0,
+            ),
+            credit=Sum("received_amount", filter=Q(payment_type="credit"), default=D0),
+            cash_repaid=Sum("received_amount", filter=cash_repayment, default=D0),
+            card_repaid=Sum("received_amount", filter=card_repayment, default=D0),
+        )
+        # Allocated receipts are already counted through OrderPayment. Add only the opening-due portion.
+        opening_due_received = ledger["period_opening_due_receipts"]
+        cash_total = payment_totals["cash"] + opening_due_received["cash"]
+        visa_total = payment_totals["card"] + opening_due_received["card"]
+        bank_total = payment_totals["bank"]
         collected_total = cash_total + visa_total + bank_total
 
         # ── Products Delivered Summary (qty > 0 only) ─────────────────────
@@ -1805,7 +1831,11 @@ class PeriodicalCollectionReportView(APIView):
                 "card_and_bank": float(visa_total + bank_total),
                 "total": float(collected_total),
                 "total_with_opening": float(opening_cash + collected_total),
-                "credit": float(credit_total),
+                "credit": float(payment_totals["credit"]),
+            },
+            "customer_receipts": {
+                "cash": float(payment_totals["cash_repaid"] + opening_due_received["cash"]),
+                "card": float(payment_totals["card_repaid"] + opening_due_received["card"]),
             },
             "product_delivered_summary": delivered_summary,
             "product_received_summary": received_summary,
