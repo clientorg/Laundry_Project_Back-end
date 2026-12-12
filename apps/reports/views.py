@@ -81,6 +81,7 @@ def _get_company_header(request, user, branch_obj=None):
 
     start_t = _pick("report_start_time", None)
     end_t = _pick("report_end_time", None)
+    generated_at = timezone.localtime()
 
     return {
         "name": org.name if org else (branch.name if branch else ""),
@@ -99,7 +100,8 @@ def _get_company_header(request, user, branch_obj=None):
         "branch_id": branch.id if branch else None,
         "branch_name": branch_label,
         "generated_by": user.username,
-        "generated_at": timezone.localtime(timezone.now()).strftime("%d/%m/%Y %I:%M %p"),
+        "generated_at": generated_at.strftime("%d/%m/%Y %I:%M %p"),
+        "generated_at_iso": generated_at.isoformat(),
     }
 
 
